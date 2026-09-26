@@ -33,30 +33,41 @@ def run_cli(*args, env_extra=None, stdin=None):
 
 
 class FakeServer:
-    """Serves canned responses on localhost; `routes` maps a path prefix to (status, headers, body)."""
+    """Serves canned responses on localhost.
+
+    A route key may be a method-specific prefix like ``"POST /task/"`` (matches a request only
+    when the prefix is the start of "<METHOD> <PATH>") or a bare prefix like ``"/task/"``
+    (matches any method, longest first). Method-specific keys are tried first.
+    """
 
     def __init__(self, routes):
         self.routes, self.requests = routes, []
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
-            def _serve(self):
+            def _respond(self):
                 length = int(self.headers.get("Content-Length") or 0)
                 outer.requests.append((self.command, self.path, dict(self.headers),
                                        self.rfile.read(length) if length else b""))
-                for prefix, (status, headers, body) in outer.routes.items():
-                    if self.path.startswith(prefix):
-                        self.send_response(status)
-                        for key, value in headers.items():
-                            self.send_header(key, value)
-                        self.send_header("Content-Length", str(len(body)))
-                        self.end_headers()
-                        self.wfile.write(body)
-                        return
+                method_key = f"{self.command} {self.path}"
+                specific = [(k, v) for k, v in outer.routes.items()
+                            if " " in k and method_key.startswith(k)]
+                bare = [(k, v) for k, v in outer.routes.items()
+                        if " " not in k and self.path.startswith(k)]
+                specific.sort(key=lambda kv: len(kv[0]), reverse=True)
+                bare.sort(key=lambda kv: len(kv[0]), reverse=True)
+                for _, (status, headers, body) in specific + bare:
+                    self.send_response(status)
+                    for key, value in headers.items():
+                        self.send_header(key, value)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 self.send_response(404)
                 self.end_headers()
 
-            do_GET = do_PUT = _serve
+            do_GET = do_POST = do_PUT = do_DELETE = _respond
 
             def log_message(self, *args):
                 pass
@@ -165,10 +176,18 @@ class ErrorTests(unittest.TestCase):
 
 class SubprocessTests(unittest.TestCase):
     def test_help_exits_zero(self):
-        for args in ([], ["task"], ["task", "get"], ["task", "update"]):
+        cases = (
+            [], ["task"], ["task", "get"], ["task", "update"],
+            ["tags"], ["tags", "list"], ["tags", "add"], ["tags", "remove"],
+            ["checklist"], ["checklist", "create"], ["checklist", "edit"], ["checklist", "delete"],
+            ["item"], ["item", "create"], ["item", "edit"], ["item", "delete"],
+        )
+        for args in cases:
             result = run_cli(*args, "--help")
             self.assertEqual(result.returncode, 0, args)
             self.assertIn(b"usage: clickup", result.stdout)
+            if args and args != []:
+                self.assertIn(b"examples:", result.stdout, args)
         self.assertIn(b"CLICKUP_API_TOKEN", run_cli("--help").stdout)
 
     def test_missing_token(self):
@@ -255,6 +274,356 @@ class FakeApiTests(unittest.TestCase):
         code, _, err = run_main(["task", "get", "DEV-1"], "http://127.0.0.1:9")
         self.assertEqual(code, 1)
         self.assertTrue(err.startswith("error: network failure"), err)
+
+
+# A minimal task fixture with a Space and two tags, used by tags/tests below.
+TASK_WITH_TAGS = {
+    "id": "869abc123",
+    "custom_id": "DEV-1234",
+    "name": "Tagged",
+    "status": {"status": "open"},
+    "url": "https://app.clickup.com/t/869abc123",
+    "tags": [{"name": "app release"}, {"name": "to discuss"}],
+    "space": {"id": "90120000003"},
+    "list": {"id": "901200000001", "name": "Team backlog"},
+    "checklists": [{
+        "id": "9b1fc...-cl-1", "task_id": "869abc123", "name": "Notify", "orderindex": 0,
+        "items": [
+            {"id": "it-2", "name": "HU Slack", "orderindex": 1, "resolved": False, "parent": None, "children": []},
+            {"id": "it-1", "name": "RO Slack", "orderindex": 0, "resolved": True, "parent": None, "children": []},
+            {"id": "it-3", "name": "HU channel", "orderindex": 0, "resolved": False, "parent": "it-2", "children": []},
+        ],
+    }],
+}
+
+
+class TagsTests(unittest.TestCase):
+    def test_list_by_task_id(self):
+        body = json.dumps({
+            "tags": [{"name": "app release"}, {"name": "to discuss"}, {"name": "Approved"}],
+        }).encode()
+        routes = {
+            "/task/": (200, {}, json.dumps(TASK_WITH_TAGS).encode()),
+            "/space/": (200, {}, body),
+        }
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(["tags", "list", "DEV-1234"], srv.base)
+        self.assertEqual(code, 0, err)
+        lines = out.splitlines()
+        # Sorted with str.casefold key: "app release" < "Approved" < "to discuss"
+        # (lowercased: "app release" < "approved" < "to discuss").
+        self.assertEqual(lines[0], "Space 90120000003: 3 tags")
+        self.assertEqual(lines[1:], ["app release", "Approved", "to discuss"])
+
+    def test_list_by_space(self):
+        body = json.dumps({"tags": [{"name": "Approved"}, {"name": "zzz"}]}).encode()
+        with FakeServer({"/space/": (200, {}, body)}) as srv:
+            code, out, err = run_main(["tags", "list", "--space", "90120000003"], srv.base)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out.startswith("Space 90120000003:"), out)
+        # No task id was sent.
+        self.assertFalse(srv.requests[0][1].startswith("/task/"))
+
+    def test_list_requires_exactly_one_target(self):
+        with FakeServer({"/": (404, {}, b"")}) as srv:
+            base = srv.base
+        # Neither task_id nor --space: exit 2 with an error line; no API call.
+        with FakeServer({}) as srv:
+            code, out, err = run_main(["tags", "list"], srv.base)
+            self.assertEqual(code, 2)
+            self.assertIn("exactly one", err)
+            code, _, err = run_main(["tags", "list", "DEV-1234", "--space", "9"], srv.base)
+            self.assertEqual(code, 2)
+            self.assertIn("exactly one", err)
+
+    def test_add_uses_space_spelling_for_differently_cased_input(self):
+        space_tags = json.dumps({"tags": [
+            {"name": "app release"}, {"name": "to discuss"},
+        ]}).encode()
+        task = json.dumps(TASK_WITH_TAGS).encode()
+        responses = []
+        captured = []
+        routes = {
+            "/task/DEV-1234": (200, {}, task),
+            "GET /space/90120000003/tag": (200, {}, space_tags),
+            "POST /task/DEV-1234/tag/app%20release": (200, {}, b""),
+        }
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(["tags", "add", "DEV-1234", "APP Release"], srv.base)
+        self.assertEqual(code, 0, err)
+        # URL-encoded canonical form, with custom id query params.
+        method_path = [r[1] for r in srv.requests]
+        post = [r for r in srv.requests if r[0] == "POST"]
+        self.assertEqual(len(post), 1)
+        self.assertIn("custom_task_ids=true", post[0][1])
+        self.assertIn("team_id=1234567", post[0][1])
+        # Compact output echoes the user's input, not the canonical form.
+        self.assertIn("added tag 'APP Release' to DEV-1234", out)
+
+    def test_add_unknown_tag_refuses_with_hint_and_no_post(self):
+        space_tags = json.dumps({"tags": [
+            {"name": "app release"}, {"name": "extra deploy steps"},
+        ]}).encode()
+        task = json.dumps(TASK_WITH_TAGS).encode()
+        routes = {
+            "/task/DEV-1234": (200, {}, task),
+            "GET /space/90120000003/tag": (200, {}, space_tags),
+        }
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(["tags", "add", "DEV-1234", "rlease"], srv.base)
+        self.assertEqual(code, 2, err)
+        self.assertIn("no tag named 'rlease' in Space 90120000003", err)
+        self.assertIn("closest: app release", err)
+        self.assertIn("list all: clickup tags list DEV-1234", err)
+        self.assertIn("add it anyway: --new", err)
+        # No POST recorded.
+        self.assertFalse(any(r[0] == "POST" for r in srv.requests))
+
+    def test_add_new_skips_space_lookup(self):
+        task = json.dumps(TASK_WITH_TAGS).encode()
+        routes = {
+            "/task/DEV-1234": (200, {}, task),
+            "POST /task/DEV-1234/tag/brand-new": (200, {}, b""),
+        }
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(
+                ["tags", "add", "DEV-1234", "brand-new", "--new"], srv.base)
+        self.assertEqual(code, 0, err)
+        # No GET to the Space tag endpoint.
+        self.assertFalse(any(r[0] == "GET" and "/tag" in r[1] for r in srv.requests))
+        self.assertIn("added tag 'brand-new' to DEV-1234", out)
+
+    def test_remove_unknown_tag_is_a_usage_error_with_no_delete(self):
+        task = json.dumps(TASK_WITH_TAGS).encode()
+        with FakeServer({"/task/": (200, {}, task)}) as srv:
+            code, out, err = run_main(
+                ["tags", "remove", "DEV-1234", "missing"], srv.base)
+        self.assertEqual(code, 2, err)
+        self.assertIn("is not on DEV-1234", err)
+        self.assertIn("current tags on DEV-1234:", err)
+        self.assertNotIn("app release", out)  # nothing has been removed yet
+        self.assertFalse(any(r[0] == "DELETE" for r in srv.requests))
+
+    def test_tag_name_with_slash_is_url_encoded(self):
+        task = json.dumps(TASK_WITH_TAGS).encode()
+        routes = {
+            "/task/DEV-1234": (200, {}, task),
+            "POST /task/DEV-1234/tag/qa%2Fdev": (200, {}, b""),
+        }
+        with FakeServer(routes) as srv:
+            # Use --new so the Space lookup doesn't reject the test name first.
+            code, out, err = run_main(
+                ["tags", "add", "DEV-1234", "qa/dev", "--new"], srv.base)
+        self.assertEqual(code, 0, err)
+        post = [r for r in srv.requests if r[0] == "POST"]
+        self.assertEqual(len(post), 1)
+        self.assertTrue(post[0][1].startswith("/task/DEV-1234/tag/qa%2Fdev"),
+                        post[0][1])
+
+    def test_partial_failure_prints_added_lines_and_exits_1(self):
+        space_tags = json.dumps({"tags": [
+            {"name": "first"}, {"name": "second"},
+        ]}).encode()
+        task = json.dumps(TASK_WITH_TAGS).encode()
+        routes = {
+            "/task/DEV-1234": (200, {}, task),
+            "GET /space/90120000003/tag": (200, {}, space_tags),
+            "POST /task/DEV-1234/tag/first": (200, {}, b""),
+            "POST /task/DEV-1234/tag/second": (
+                400, {}, json.dumps({"err": "Tag not in Space", "ECODE": "X_1"}).encode()),
+        }
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(
+                ["tags", "add", "DEV-1234", "first", "second"], srv.base)
+        self.assertEqual(code, 1, err)
+        self.assertIn("added tag 'first' to DEV-1234", out)
+        self.assertNotIn("added tag 'second'", out)
+        self.assertIn("Tag not in Space", err)
+
+
+class ChecklistTests(unittest.TestCase):
+    def test_create_sends_post(self):
+        body = json.dumps({"checklist": {"id": "cl-x", "name": "Notify"}}).encode()
+        routes = {"POST /task/DEV-1234/checklist": (200, {}, body)}
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(
+                ["checklist", "create", "DEV-1234", "Notify"], srv.base)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "created checklist 'Notify' [checklist cl-x] on DEV-1234\n")
+        method, path, _, sent = [r for r in srv.requests if r[0] == "POST"][0]
+        self.assertIn("custom_task_ids=true", path)
+        self.assertEqual(json.loads(sent.decode("utf-8")), {"name": "Notify"})
+
+    def test_edit_requires_a_flag(self):
+        code, _, err = run_main(["checklist", "edit", "cl-x"], "http://127.0.0.1:9")
+        self.assertEqual(code, 2)
+        self.assertIn("--name or --position", err)
+
+    def test_edit_position_must_be_int(self):
+        code, _, err = run_main(["checklist", "edit", "cl-x", "--position", "abc"],
+                                "http://127.0.0.1:9")
+        self.assertEqual(code, 2)
+
+    def test_edit_sends_body(self):
+        routes = {"PUT /checklist/cl-x": (200, {}, b"{}")}
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(
+                ["checklist", "edit", "cl-x", "--name", "Renamed", "--position", "0"],
+                srv.base)
+        self.assertEqual(code, 0, err)
+        method, path, _, sent = srv.requests[0]
+        self.assertEqual(method, "PUT")
+        self.assertEqual(path, "/checklist/cl-x")
+        self.assertEqual(json.loads(sent.decode("utf-8")), {"name": "Renamed", "position": 0})
+        self.assertIn("name='Renamed'", out)
+        self.assertIn("position=0", out)
+
+    def test_delete_prints_record_before_404_for_unknown_id(self):
+        task = json.dumps(TASK_WITH_TAGS).encode()
+        routes = {"/task/DEV-1234": (200, {}, task)}
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(
+                ["checklist", "delete", "DEV-1234", "cl-unknown"], srv.base)
+        self.assertEqual(code, 2, err)
+        self.assertIn("error: checklist cl-unknown is not on the task", err)
+        # None of the requests should have been a DELETE.
+        self.assertFalse(any(r[0] == "DELETE" for r in srv.requests))
+
+    def test_delete_happy_path_records_then_sends(self):
+        task = json.dumps(TASK_WITH_TAGS).encode()
+        routes = {
+            "/task/DEV-1234": (200, {}, task),
+            "DELETE /checklist/9b1fc...-cl-1": (200, {}, b""),
+        }
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(
+                ["checklist", "delete", "DEV-1234", "9b1fc...-cl-1"], srv.base)
+        self.assertEqual(code, 0, err)
+        # The record is on stdout before the DELETE is recorded in srv.requests.
+        self.assertIn("deleting from DEV-1234:", out)
+        self.assertIn("[checklist 9b1fc...-cl-1]", out)
+        self.assertTrue(out.endswith("deleted checklist 9b1fc...-cl-1\n"))
+        delete = [r for r in srv.requests if r[0] == "DELETE"]
+        self.assertEqual(len(delete), 1)
+        get = [r for r in srv.requests if r[0] == "GET"]
+        self.assertEqual(len(get), 1)
+        # The GET happened before the DELETE so the record is correct.
+        self.assertLess(srv.requests.index(get[0]), srv.requests.index(delete[0]))
+
+
+class ItemTests(unittest.TestCase):
+    def test_create_picks_most_recent_when_multiple_match(self):
+        body = json.dumps({"checklist": {
+            "items": [
+                {"id": "old", "name": "RO Slack", "orderindex": 0, "date_created": "1000"},
+                {"id": "newer", "name": "RO Slack", "orderindex": 1, "date_created": "2000"},
+            ],
+        }}).encode()
+        routes = {"POST /checklist/cl-x/checklist_item": (200, {}, body)}
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(["item", "create", "cl-x", "RO Slack"], srv.base)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "created item 'RO Slack' [item newer] in checklist cl-x\n")
+
+    def test_create_without_id_falls_back_to_task_get_hint(self):
+        body = json.dumps({"checklist": {"items": [{"id": "other", "name": "Other"}]}}).encode()
+        routes = {"POST /checklist/cl-x/checklist_item": (200, {}, body)}
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(["item", "create", "cl-x", "RO Slack"], srv.base)
+        self.assertEqual(code, 0, err)
+        self.assertIn("(id not returned; see clickup task get)", out)
+
+    def test_edit_resolved_and_unresolved_together_is_a_usage_error(self):
+        code, _, err = run_main(
+            ["item", "edit", "cl-x", "it-1", "--resolved", "--unresolved"],
+            "http://127.0.0.1:9")
+        self.assertEqual(code, 2)
+
+    def test_edit_no_parent_sends_null(self):
+        routes = {"PUT /checklist/cl-x/checklist_item/it-1": (200, {}, b"{}")}
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(
+                ["item", "edit", "cl-x", "it-1", "--no-parent"], srv.base)
+        self.assertEqual(code, 0, err)
+        _, _, _, sent = srv.requests[0]
+        self.assertEqual(json.loads(sent.decode("utf-8")), {"parent": None})
+        self.assertIn("parent=null", out)
+
+    def test_edit_assignee_send_string_and_clear(self):
+        routes = {
+            "PUT /checklist/cl-x/checklist_item/it-1": (200, {}, b"{}"),
+        }
+        with FakeServer(routes) as srv:
+            code, _, err = run_main(
+                ["item", "edit", "cl-x", "it-1", "--assignee", "12345"], srv.base)
+            self.assertEqual(code, 0, err)
+            _, _, _, sent = srv.requests[0]
+            self.assertEqual(json.loads(sent.decode("utf-8")), {"assignee": "12345"})
+        with FakeServer(routes) as srv:
+            code, _, err = run_main(
+                ["item", "edit", "cl-x", "it-1", "--no-assignee"], srv.base)
+            self.assertEqual(code, 0, err)
+            _, _, _, sent = srv.requests[0]
+            self.assertEqual(json.loads(sent.decode("utf-8")), {"assignee": None})
+
+    def test_edit_no_flags_is_a_usage_error(self):
+        code, _, err = run_main(["item", "edit", "cl-x", "it-1"], "http://127.0.0.1:9")
+        self.assertEqual(code, 2)
+
+    def test_delete_nested_item_prints_subtree_first(self):
+        task = json.dumps(TASK_WITH_TAGS).encode()
+        routes = {
+            "/task/DEV-1234": (200, {}, task),
+            "DELETE /checklist/9b1fc...-cl-1/checklist_item/it-2": (200, {}, b""),
+        }
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(
+                ["item", "delete", "DEV-1234", "it-2"], srv.base)
+        self.assertEqual(code, 0, err)
+        self.assertIn("deleting from DEV-1234:", out)
+        # The parent (it-2) and its child (it-3) both appear in the record.
+        self.assertIn("[ ] HU Slack  [item it-2]", out)
+        self.assertIn("[ ] HU channel  [item it-3]", out)
+        self.assertTrue(out.endswith("deleted item it-2 and 1 sub-item(s)\n"))
+
+    def test_delete_unknown_item_is_a_usage_error_without_delete(self):
+        task = json.dumps(TASK_WITH_TAGS).encode()
+        with FakeServer({"/task/": (200, {}, task)}) as srv:
+            code, out, err = run_main(
+                ["item", "delete", "DEV-1234", "it-missing"], srv.base)
+        self.assertEqual(code, 2, err)
+        self.assertIn("is not on any checklist of the task", err)
+        self.assertFalse(any(r[0] == "DELETE" for r in srv.requests))
+
+
+class LookupTests(unittest.TestCase):
+    def test_find_checklist_returns_it_or_lists_options(self):
+        task = {"checklists": [{"id": "cl-x", "name": "X"}, {"id": "cl-y", "name": "Y"}]}
+        self.assertEqual(clickup.find_checklist(task, "cl-y")["id"], "cl-y")
+        with self.assertRaises(clickup.CliError) as ctx:
+            clickup.find_checklist(task, "cl-missing")
+        self.assertEqual(ctx.exception.exit_code, clickup.EXIT_USAGE)
+        self.assertIn("cl-x", str(ctx.exception))
+
+    def test_find_item_returns_checklist_and_item(self):
+        cl, item = clickup.find_item(TASK_WITH_TAGS, "it-3")
+        self.assertEqual(cl["id"], "9b1fc...-cl-1")
+        self.assertEqual(item["id"], "it-3")
+
+    def test_item_subtree_wraps_a_nested_item_with_descendants(self):
+        cl = TASK_WITH_TAGS["checklists"][0]
+        item = next(i for i in cl["items"] if i["id"] == "it-2")
+        wrapped = clickup.item_subtree(cl, item)
+        names = [i["id"] for i in wrapped["items"]]
+        self.assertEqual(names, ["it-2", "it-3"])
+        # The wrapped item is rendered as a root, so its original parent is dropped.
+        self.assertIsNone(wrapped["items"][0]["parent"])
+        # And its children list is cleared (format_checklist rebuilds from parent ids).
+        self.assertEqual(wrapped["items"][0]["children"], [])
+        # The whole subtree still renders through format_checklist without surprises.
+        lines = clickup.format_checklist(wrapped)
+        self.assertEqual(lines[1:], ["    [ ] HU Slack  [item it-2]",
+                                     "      [ ] HU channel  [item it-3]"])
 
 
 class DownloadTests(unittest.TestCase):
