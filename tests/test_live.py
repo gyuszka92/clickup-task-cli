@@ -1,6 +1,7 @@
 """Live tests against the real ClickUp API, run against a disposable task created for the run.
 
-Skipped unless tests/live.local.json exists: {"list_id": "<list to create the task in>", "tag": "<existing tag>"}.
+Skipped unless tests/live.local.json exists:
+  {"list_id": "<list to create the task in>", "tag": "<existing tag>", "status": "<optional status>"}
 Set CLICKUP_TEST_KEEP=1 to keep the task for a look in the ClickUp UI; the task URL is printed.
 """
 
@@ -59,12 +60,14 @@ class LiveTaskTests(unittest.TestCase):
         cls.token = clickup.load_token()
         cls.tag = config["tag"]
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        created = clickup.api_request(
-            "POST", f"/list/{config['list_id']}/task", cls.token,
-            body={"name": f"clickup-cli test {stamp} — safe to delete", "markdown_content": SEED,
-                  "tags": [cls.tag]})
+        body = {"name": f"clickup-cli test {stamp} — safe to delete", "markdown_content": SEED,
+                "tags": [cls.tag]}
+        if config.get("status"):
+            body["status"] = config["status"]
+        created = clickup.api_request("POST", f"/list/{config['list_id']}/task", cls.token, body=body)
         cls.task_id = created["id"]
-        cls.custom_id = created.get("custom_id")
+        # The create response can carry custom_id null; the task read has it.
+        cls.custom_id = created.get("custom_id") or clickup.get_task(cls.task_id, "", cls.token).get("custom_id")
         cls.url = created.get("url") or f"https://app.clickup.com/t/{cls.task_id}"
         cls.name = created["name"]
         print(f"\ncreated test task {cls.custom_id} {cls.url}", file=sys.stderr)
