@@ -188,6 +188,12 @@ class SubprocessTests(unittest.TestCase):
             finally:
                 clickup._token = None
 
+    def test_token_with_control_characters_is_refused_unechoed(self):
+        result = run_cli("task", "get", "DEV-1", env_extra={clickup.TOKEN_ENV: "pk_abc\ndef"})
+        self.assertEqual(result.returncode, 3)
+        self.assertNotIn(b"pk_abc", result.stderr + result.stdout)
+        self.assertNotIn(b"Traceback", result.stderr)
+
     def test_empty_markdown_refused(self):
         self.assertEqual(run_cli("task", "update", "DEV-1", "--markdown-file", "-", stdin=b" \n").returncode, 2)
 
@@ -276,6 +282,25 @@ class DownloadTests(unittest.TestCase):
             with self.assertRaises(clickup.CliError):
                 clickup.download_attachments(self._task(srv.base, 999), tmp, io.StringIO())
             self.assertFalse((Path(tmp) / "shot.png").exists())
+
+    def test_failed_rerun_keeps_earlier_download(self):
+        with FakeServer({"/file": (403, {"Content-Type": "text/plain"}, b"expired")}) as srv, \
+                tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "shot.png").write_bytes(b"earlier")
+            with self.assertRaises(clickup.CliError):
+                clickup.download_attachments(self._task(srv.base, 7), tmp, io.StringIO())
+            self.assertEqual((Path(tmp) / "shot.png").read_bytes(), b"earlier")
+            self.assertFalse((Path(tmp) / "shot.png.part").exists())
+
+    def test_directory_that_is_a_file_is_a_usage_error(self):
+        with tempfile.NamedTemporaryFile(delete=False) as fh:
+            path = fh.name
+        try:
+            with self.assertRaises(clickup.CliError) as ctx:
+                clickup.download_attachments(self._task("http://127.0.0.1:9", 1), path, io.StringIO())
+            self.assertEqual(ctx.exception.exit_code, clickup.EXIT_USAGE)
+        finally:
+            os.unlink(path)
 
     def test_html_response_fails(self):
         page = b"<html>login</html>"

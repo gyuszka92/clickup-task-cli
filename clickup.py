@@ -77,6 +77,11 @@ def load_token():
             token = ""
     if not token:
         raise CliError(missing_token_message(), EXIT_NO_TOKEN)
+    # urllib rejects such a header with a ValueError that quotes the whole value, token included.
+    if any(ch.isspace() or not ch.isprintable() for ch in token):
+        raise CliError("error: the ClickUp API token contains whitespace or control characters;"
+                       f" check {TOKEN_ENV} or {token_file_path()} (it must be one line, pk_…)",
+                       EXIT_NO_TOKEN)
     _token = token
     return token
 
@@ -124,6 +129,8 @@ def api_request(method, path, token, query=None, body=None):
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
             raw = resp.read().decode("utf-8")
+    except UnicodeDecodeError:
+        raise CliError(f"error: ClickUp returned a response to {method} {path} that is not UTF-8")
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", errors="replace")
         raise format_api_error(exc.code, raw, path)
@@ -250,7 +257,10 @@ def safe_filename(name, fallback):
 
 def download_attachments(task, directory, out):
     directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True)
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise CliError(f"error: cannot create download directory {directory}: {exc.strerror}", EXIT_USAGE)
     used = set()
     failures = 0
     for att in task.get("attachments") or []:
@@ -289,9 +299,17 @@ def download_attachments(task, directory, out):
 def _fetch_to_file(url, target):
     # Signed attachment URLs carry their own authz_token; the API token is never sent to them.
     req = urllib.request.Request(url, headers={"User-Agent": "clickup-cli"})
+    try:
+        resp = urllib.request.urlopen(req, timeout=TIMEOUT)
+    except urllib.error.HTTPError as exc:
+        raise CliError(f"HTTP {exc.code} from the signed URL (expired or already used?)")
+    except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as exc:
+        raise CliError(f"network failure: {getattr(exc, 'reason', exc)}")
+    # Written beside the target and renamed on success, so a failed rerun never touches an earlier download.
+    part = target.with_name(target.name + ".part")
     written = 0
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp, open(target, "wb") as fh:
+        with resp, open(part, "wb") as fh:
             content_type = resp.headers.get("Content-Type", "")
             while True:
                 chunk = resp.read(65536)
@@ -299,12 +317,10 @@ def _fetch_to_file(url, target):
                     break
                 fh.write(chunk)
                 written += len(chunk)
-    except urllib.error.HTTPError as exc:
-        target.unlink(missing_ok=True)
-        raise CliError(f"HTTP {exc.code} from the signed URL (expired or already used?)")
-    except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as exc:
-        target.unlink(missing_ok=True)
-        raise CliError(f"network failure: {getattr(exc, 'reason', exc)}")
+        os.replace(part, target)
+    except (socket.timeout, TimeoutError, OSError) as exc:
+        part.unlink(missing_ok=True)
+        raise CliError(f"download failed: {getattr(exc, 'strerror', None) or exc}")
     return written, content_type
 
 
@@ -352,6 +368,7 @@ def read_markdown(path):
 def cmd_task_update(args):
     text = read_markdown(args.markdown_file)
     token = load_token()
+    # The API accepts a PUT by custom id (live-tested), so no lookup of the internal id is needed.
     task = api_request("PUT", f"/task/{urllib.parse.quote(args.task_id)}", token,
                        query=task_query(args.task_id, args.workspace),
                        body={"markdown_content": text})

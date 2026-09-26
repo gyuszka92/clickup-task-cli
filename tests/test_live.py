@@ -66,12 +66,13 @@ class LiveTaskTests(unittest.TestCase):
             body["status"] = config["status"]
         created = clickup.api_request("POST", f"/list/{config['list_id']}/task", cls.token, body=body)
         cls.task_id = created["id"]
-        # The create response can carry custom_id null; the task read has it.
-        cls.custom_id = created.get("custom_id") or clickup.get_task(cls.task_id, "", cls.token).get("custom_id")
         cls.url = created.get("url") or f"https://app.clickup.com/t/{cls.task_id}"
-        cls.name = created["name"]
-        print(f"\ncreated test task {cls.custom_id} {cls.url}", file=sys.stderr)
+        cls.custom_id = None
         try:
+            # The create response can carry custom_id null; the task read has it.
+            cls.custom_id = created.get("custom_id") or clickup.get_task(cls.task_id, "", cls.token).get("custom_id")
+            cls.name = created["name"]
+            print(f"\ncreated test task {cls.custom_id} {cls.url}", file=sys.stderr)
             checklist = clickup.api_request("POST", f"/task/{cls.task_id}/checklist", cls.token,
                                             body={"name": "clickup-cli checklist"})["checklist"]
             cls.checklist_id = checklist["id"]
@@ -127,7 +128,7 @@ class LiveTaskTests(unittest.TestCase):
     def test_3_json_is_raw_and_has_no_token(self):
         out = self.assert_ok(cli("task", "get", self.task_id, "--json"))
         self.assertEqual(json.loads(out)["id"], self.task_id)
-        self.assertNotIn(self.token, out)
+        self.assertFalse(self.token in out, "the token appears in --json output")
 
     def test_4_download_attachments(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -158,7 +159,7 @@ class LiveTaskTests(unittest.TestCase):
         bad = cli("task", "get", "ZZZ-999999999")
         self.assertEqual(bad.returncode, 1)
         self.assertTrue(bad.stderr.startswith(b"error: "), bad.stderr)
-        self.assertNotIn(self.token.encode(), bad.stderr)
+        self.assertFalse(self.token.encode() in bad.stderr, "the token appears in the error output")
 
         empty = cli("task", "update", self.task_id, "--markdown-file", "-", stdin=b"")
         self.assertEqual(empty.returncode, 2)
