@@ -1,0 +1,170 @@
+"""Live tests against the real ClickUp API, run against a disposable task created for the run.
+
+Skipped unless tests/live.local.json exists: {"list_id": "<list to create the task in>", "tag": "<existing tag>"}.
+Set CLICKUP_TEST_KEEP=1 to keep the task for a look in the ClickUp UI; the task URL is printed.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import clickup  # noqa: E402
+
+CONFIG_PATH = ROOT / "tests" / "live.local.json"
+
+# 1x1 transparent PNG.
+PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+    "0000000d4944415478da63f8ffff3f0005fe02fea7d6a4a00000000049454e44ae426082")
+
+SEED = "Seed description for the clickup-cli live test.\n\n- [ ] seed box\n"
+LONG_LINE = " ".join(["This sentence is one unwrapped paragraph that must stay on one line."] * 9)
+BODY = (f"Updated by the clickup-cli live test őűăîș ĂÎȘȚ 🚗\n\n- [ ] first box\n- [x] second box\n\n"
+        f"{LONG_LINE}\n")
+
+
+def cli(*args, stdin=None, env=None):
+    return subprocess.run([sys.executable, str(ROOT / "clickup.py"), *args], input=stdin,
+                          capture_output=True, env=env, timeout=120)
+
+
+def upload_attachment(token, task_id, filename, data):
+    boundary = uuid.uuid4().hex
+    body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"{filename}\"\r\n"
+            f"Content-Type: image/png\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
+    req = urllib.request.Request(
+        f"{clickup.API_BASE}/task/{task_id}/attachment", data=body, method="POST",
+        headers={"Authorization": token, "Content-Type": f"multipart/form-data; boundary={boundary}",
+                 "User-Agent": "clickup-cli-tests"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+@unittest.skipUnless(CONFIG_PATH.exists(), "tests/live.local.json not present")
+class LiveTaskTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        cls.token = clickup.load_token()
+        cls.tag = config["tag"]
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        created = clickup.api_request(
+            "POST", f"/list/{config['list_id']}/task", cls.token,
+            body={"name": f"clickup-cli test {stamp} — safe to delete", "markdown_content": SEED,
+                  "tags": [cls.tag]})
+        cls.task_id = created["id"]
+        cls.custom_id = created.get("custom_id")
+        cls.url = created.get("url") or f"https://app.clickup.com/t/{cls.task_id}"
+        cls.name = created["name"]
+        print(f"\ncreated test task {cls.custom_id} {cls.url}", file=sys.stderr)
+        try:
+            checklist = clickup.api_request("POST", f"/task/{cls.task_id}/checklist", cls.token,
+                                            body={"name": "clickup-cli checklist"})["checklist"]
+            cls.checklist_id = checklist["id"]
+            for name in ("done item", "open item"):
+                checklist = clickup.api_request(
+                    "POST", f"/checklist/{cls.checklist_id}/checklist_item", cls.token,
+                    body={"name": name})["checklist"]
+            items = {item["name"]: item["id"] for item in checklist["items"]}
+            cls.done_item, cls.open_item = items["done item"], items["open item"]
+            clickup.api_request("PUT", f"/checklist/{cls.checklist_id}/checklist_item/{cls.done_item}",
+                                cls.token, body={"resolved": True})
+            upload_attachment(cls.token, cls.task_id, "pixel.png", PNG)
+        except Exception:
+            cls.tearDownClass()
+            raise
+
+    @classmethod
+    def tearDownClass(cls):
+        if os.environ.get("CLICKUP_TEST_KEEP") == "1":
+            print(f"\nkept test task {cls.custom_id} for review: {cls.url}", file=sys.stderr)
+            return
+        # Deletes only the task this run created, by the id its create call returned.
+        try:
+            clickup.api_request("DELETE", f"/task/{cls.task_id}", cls.token)
+        except clickup.CliError as exc:
+            print(f"\nFAILED to delete test task {cls.url}: {exc}", file=sys.stderr)
+
+    def assert_ok(self, result):
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        return result.stdout.decode("utf-8")
+
+    def check_compact_view(self, out):
+        self.assertIn(self.name, out)
+        self.assertIn(self.tag, out.splitlines()[4])
+        self.assertIn(f"[checklist {self.checklist_id}]", out)
+        self.assertIn(f"[x] done item  [item {self.done_item}]", out)
+        self.assertIn(f"[ ] open item  [item {self.open_item}]", out)
+        self.assertIn("pixel.png", out)
+        self.assertIn("--- description (markdown) ---", out)
+
+    def test_1_get_by_internal_id(self):
+        out = self.assert_ok(cli("task", "get", self.task_id))
+        self.check_compact_view(out)
+        self.assertIn("seed box", out)
+
+    def test_2_get_by_custom_id(self):
+        if not self.custom_id:
+            self.skipTest("the list's Space has no custom task ids")
+        out = self.assert_ok(cli("task", "get", self.custom_id))
+        self.assertTrue(out.startswith(f"{self.custom_id} · {self.task_id} · "), out[:80])
+        self.check_compact_view(out)
+
+    def test_3_json_is_raw_and_has_no_token(self):
+        out = self.assert_ok(cli("task", "get", self.task_id, "--json"))
+        self.assertEqual(json.loads(out)["id"], self.task_id)
+        self.assertNotIn(self.token, out)
+
+    def test_4_download_attachments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assert_ok(cli("task", "get", self.task_id, "--download-attachments", tmp))
+            self.assertEqual((Path(tmp) / "pixel.png").read_bytes(), PNG)
+
+    def roundtrip(self, task_id, via_stdin):
+        if via_stdin:
+            out = self.assert_ok(cli("task", "update", task_id, "--markdown-file", "-", stdin=BODY.encode("utf-8")))
+        else:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "body.md"
+                path.write_bytes(BODY.encode("utf-8"))
+                out = self.assert_ok(cli("task", "update", task_id, "--markdown-file", str(path)))
+        self.assertTrue(out.startswith("updated "), out)
+        back = self.assert_ok(cli("task", "get", task_id, "--description-only"))
+        self.assertEqual(back.rstrip("\n"), BODY.rstrip("\n"))
+
+    def test_5_update_by_internal_id_from_file(self):
+        self.roundtrip(self.task_id, via_stdin=False)
+
+    def test_6_update_by_custom_id_from_stdin(self):
+        if not self.custom_id:
+            self.skipTest("the list's Space has no custom task ids")
+        self.roundtrip(self.custom_id, via_stdin=True)
+
+    def test_7_errors(self):
+        bad = cli("task", "get", "ZZZ-999999999")
+        self.assertEqual(bad.returncode, 1)
+        self.assertTrue(bad.stderr.startswith(b"error: "), bad.stderr)
+        self.assertNotIn(self.token.encode(), bad.stderr)
+
+        empty = cli("task", "update", self.task_id, "--markdown-file", "-", stdin=b"")
+        self.assertEqual(empty.returncode, 2)
+
+        home = tempfile.mkdtemp()
+        env = {k: v for k, v in os.environ.items() if k != clickup.TOKEN_ENV}
+        env.update(HOME=home, USERPROFILE=home)
+        self.assertEqual(cli("task", "get", self.task_id, env=env).returncode, 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

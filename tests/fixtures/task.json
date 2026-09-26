@@ -1,0 +1,35 @@
+{
+  "id": "869abc123",
+  "custom_id": "DEV-1234",
+  "name": "Fix the invoice export",
+  "status": {"status": "in progress", "color": "#4194f6", "type": "custom", "orderindex": 2},
+  "url": "https://app.clickup.com/t/869abc123",
+  "description": "As a user\nI want őűăîș",
+  "markdown_description": "As a user\n\n- [ ] first\n- [x] second\n\nőűăîș 🚗",
+  "tags": [
+    {"name": "app release", "tag_fg": "#fff", "tag_bg": "#f00"},
+    {"name": "to discuss", "tag_fg": "#fff", "tag_bg": "#0f0"}
+  ],
+  "checklists": [
+    {
+      "id": "cl-1",
+      "task_id": "869abc123",
+      "name": "Notify",
+      "orderindex": 0,
+      "resolved": 1,
+      "unresolved": 2,
+      "items": [
+        {"id": "it-2", "name": "HU Slack", "orderindex": 1, "resolved": false, "parent": null, "children": []},
+        {"id": "it-1", "name": "RO Slack", "orderindex": 0, "resolved": true, "parent": null, "children": []},
+        {"id": "it-3", "name": "HU channel", "orderindex": 0, "resolved": false, "parent": "it-2", "children": []}
+      ]
+    }
+  ],
+  "attachments": [
+    {"id": "aaaa-1111.png", "title": "image.png", "extension": "png", "mimetype": "image/png",
+     "size": 12595, "url": "https://t1234567.p.clickup-attachments.com/t1234567/aaaa-1111/image.png?authz_token=SIGNED"}
+  ],
+  "list": {"id": "901200000001", "name": "Team backlog"},
+  "folder": {"id": "901200000002", "name": "Acme"},
+  "space": {"id": "90120000003"}
+}
