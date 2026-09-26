@@ -2,6 +2,7 @@
 """clickup — a compact command-line client for the ClickUp REST API (v2)."""
 
 import argparse
+import difflib
 import json
 import os
 import re
@@ -140,6 +141,22 @@ def api_request(method, path, token, query=None, body=None):
     if not raw.strip():
         return None
     return json.loads(raw)
+
+
+# ---------- shared helpers ----------
+
+def add_task_id(parser):
+    parser.add_argument("task_id", metavar="TASK_ID",
+                        help="custom id (DEV-1234) or internal id (869abc123)")
+
+
+def path_part(value):
+    """URL-encode a value placed in a path segment; tag names contain spaces or '/'."""
+    return urllib.parse.quote(str(value), safe="")
+
+
+def print_json(data):
+    print(json.dumps(data, indent=2, ensure_ascii=False))
 
 
 # ---------- formatting ----------
@@ -326,6 +343,53 @@ def _fetch_to_file(url, target):
 
 # ---------- commands ----------
 
+def find_checklist(task, checklist_id):
+    for cl in task.get("checklists") or []:
+        if cl.get("id") == checklist_id:
+            return cl
+    available = ", ".join(f"{cl.get('name', '')} [{cl.get('id')}]"
+                          for cl in task.get("checklists") or [])
+    hint = (f"\nhint: checklists on the task: {available}" if available
+            else "\nhint: run `clickup task get TASK_ID` to find checklists")
+    raise CliError(f"error: checklist {checklist_id} is not on the task{hint}", EXIT_USAGE)
+
+
+def find_item(task, item_id):
+    for cl in task.get("checklists") or []:
+        for item in flatten_items(cl.get("items") or []):
+            if item.get("id") == item_id:
+                return cl, item
+    raise CliError(
+        f"error: item {item_id} is not on any checklist of the task"
+        "\nhint: run `clickup task get TASK_ID` (item ids appear in the checklist listing)",
+        EXIT_USAGE)
+
+
+def item_subtree(checklist, item):
+    """Wrap `item` and all of its descendants as a synthetic checklist for format_checklist."""
+    all_items = flatten_items(checklist.get("items") or [])
+    ids = {i.get("id") for i in all_items}
+    children = {}
+    for i in all_items:
+        parent = i.get("parent") if i.get("parent") in ids else None
+        children.setdefault(parent, []).append(i)
+    for siblings in children.values():
+        siblings.sort(key=lambda i: i.get("orderindex") or 0)
+    subtree = []
+    def walk(item_id):
+        for child in children.get(item_id, []):
+            subtree.append(child)
+            walk(child.get("id"))
+    walk(item.get("id"))
+    rendered = dict(item)
+    # The item's original parent is outside the subtree, so drop children and force parent=None
+    # to make it render as a root in format_checklist.
+    rendered["parent"] = None
+    rendered["children"] = []
+    return {"name": checklist.get("name", ""), "id": checklist.get("id"),
+            "items": [rendered] + subtree}
+
+
 def get_task(task_id, workspace, token):
     query = dict(task_query(task_id, workspace), include_markdown_description="true")
     return api_request("GET", f"/task/{urllib.parse.quote(task_id)}", token, query=query)
@@ -336,7 +400,7 @@ def cmd_task_get(args):
     task = get_task(args.task_id, args.workspace, token)
     machine_output = args.json or args.description_only
     if args.json:
-        print(json.dumps(task, indent=2, ensure_ascii=False))
+        print_json(task)
     elif args.description_only:
         text = task.get("markdown_description")
         if text is None:
@@ -373,11 +437,260 @@ def cmd_task_update(args):
                        query=task_query(args.task_id, args.workspace),
                        body={"markdown_content": text})
     if args.json:
-        print(json.dumps(task, indent=2, ensure_ascii=False))
+        print_json(task)
         return
     task = task or {}
     ids = " · ".join(x for x in (task.get("custom_id"), task.get("id")) if x) or args.task_id
     print(f"updated {ids} · {task.get('url', '')} · {len(text)} chars")
+
+
+# ---------- tags commands ----------
+
+def cmd_tags_list(args):
+    if (args.task_id and args.space) or (not args.task_id and not args.space):
+        raise CliError(
+            "error: 'clickup tags list' takes exactly one of TASK_ID or --space ID",
+            EXIT_USAGE)
+    token = load_token()
+    space_id = args.space
+    if args.task_id:
+        task = get_task(args.task_id, args.workspace, token)
+        space_id = (task.get("space") or {}).get("id")
+        if not space_id:
+            raise CliError("error: task has no Space id; can't resolve tags", EXIT_API)
+    resp = api_request("GET", f"/space/{path_part(space_id)}/tag", token) or {}
+    if args.json:
+        print_json(resp)
+        return
+    tags = resp.get("tags") or []
+    names = sorted([(t.get("name") or "") for t in tags], key=str.casefold)
+    print(f"Space {space_id}: {len(names)} tags")
+    for n in names:
+        print(n)
+
+
+def _stripped_names(raw):
+    out = [n.strip() for n in raw]
+    out = [n for n in out if n]
+    if not out:
+        raise CliError("error: no tag names provided (empty after stripping)", EXIT_USAGE)
+    return out
+
+
+def cmd_tags_add(args):
+    token = load_token()
+    task = get_task(args.task_id, args.workspace, token)
+    space_id = (task.get("space") or {}).get("id")
+    if not space_id:
+        raise CliError("error: task has no Space id; can't resolve tags", EXIT_API)
+    cleaned = _stripped_names(args.names)
+    space_lookup = {}
+    if not args.new:
+        resp = api_request("GET", f"/space/{path_part(space_id)}/tag", token) or {}
+        for tag in resp.get("tags") or []:
+            n = tag.get("name")
+            if n:
+                space_lookup[n.casefold()] = n
+        missing = [n for n in cleaned if n.casefold() not in space_lookup]
+        if missing:
+            err = [f"error: no tag named '{n}' in Space {space_id}" for n in missing]
+            close = difflib.get_close_matches(missing[0], list(space_lookup.values()),
+                                              n=3, cutoff=0.5)
+            parts = []
+            if close:
+                parts.append(f"closest: {', '.join(close)}")
+            parts.append(f"list all: clickup tags list {args.task_id}")
+            parts.append("add it anyway: --new")
+            err.append("hint: " + " · ".join(parts))
+            raise CliError("\n".join(err), EXIT_USAGE)
+    responses = []
+    try:
+        for name in cleaned:
+            canonical = space_lookup.get(name.casefold(), name)
+            path = f"/task/{path_part(args.task_id)}/tag/{path_part(canonical)}"
+            resp = api_request("POST", path, token,
+                               query=task_query(args.task_id, args.workspace))
+            responses.append(resp)
+            if not args.json:
+                print(f"added tag '{name}' to {args.task_id}")
+    except CliError:
+        if args.json and responses:
+            print_json(responses)
+        raise
+    if args.json:
+        print_json(responses)
+
+
+def cmd_tags_remove(args):
+    token = load_token()
+    task = get_task(args.task_id, args.workspace, token)
+    task_lookup = {}
+    for t in (task.get("tags") or []):
+        n = t.get("name")
+        if n:
+            task_lookup[n.casefold()] = n
+    cleaned = _stripped_names(args.names)
+    missing = [n for n in cleaned if n.casefold() not in task_lookup]
+    if missing:
+        current = ", ".join(sorted(task_lookup.values(), key=str.casefold)) or "(none)"
+        err = [f"error: tag '{n}' is not on {args.task_id}" for n in missing]
+        err.append(f"hint: current tags on {args.task_id}: {current}")
+        raise CliError("\n".join(err), EXIT_USAGE)
+    responses = []
+    try:
+        for name in cleaned:
+            canonical = task_lookup[name.casefold()]
+            path = f"/task/{path_part(args.task_id)}/tag/{path_part(canonical)}"
+            resp = api_request("DELETE", path, token,
+                               query=task_query(args.task_id, args.workspace))
+            responses.append(resp)
+            if not args.json:
+                print(f"removed tag '{name}' from {args.task_id}")
+    except CliError:
+        if args.json and responses:
+            print_json(responses)
+        raise
+    if args.json:
+        print_json(responses)
+
+
+# ---------- checklist commands ----------
+
+def cmd_checklist_create(args):
+    token = load_token()
+    path = f"/task/{path_part(args.task_id)}/checklist"
+    resp = api_request("POST", path, token,
+                       query=task_query(args.task_id, args.workspace),
+                       body={"name": args.name})
+    if args.json:
+        print_json(resp)
+        return
+    checklist_id = (resp.get("checklist") or {}).get("id")
+    if checklist_id:
+        print(f"created checklist '{args.name}' [checklist {checklist_id}] on {args.task_id}")
+    else:
+        print(f"created checklist '{args.name}' on {args.task_id}"
+              " (id not returned; see clickup task get)")
+
+
+def cmd_checklist_edit(args):
+    body = {}
+    if args.name is not None:
+        body["name"] = args.name
+    if args.position is not None:
+        body["position"] = args.position
+    if not body:
+        raise CliError("error: at least one of --name or --position is required", EXIT_USAGE)
+    token = load_token()
+    resp = api_request("PUT", f"/checklist/{path_part(args.checklist_id)}", token, body=body)
+    if args.json:
+        print_json(resp)
+        return
+    parts = []
+    if "name" in body:
+        parts.append(f"name='{body['name']}'")
+    if "position" in body:
+        parts.append(f"position={body['position']}")
+    print(f"updated checklist {args.checklist_id}: " + ", ".join(parts))
+
+
+def cmd_checklist_delete(args):
+    token = load_token()
+    task = get_task(args.task_id, args.workspace, token)
+    checklist = find_checklist(task, args.checklist_id)
+    if not args.json:
+        print(f"deleting from {args.task_id}:")
+        for line in format_checklist(checklist):
+            print(line)
+    response = api_request("DELETE", f"/checklist/{path_part(args.checklist_id)}", token)
+    if args.json:
+        print_json({"deleted": checklist, "response": response})
+        return
+    print(f"deleted checklist {args.checklist_id}")
+
+
+# ---------- item commands ----------
+
+def _resolve_item_id(resp, name):
+    items = flatten_items((resp.get("checklist") or {}).get("items") or [])
+    matches = [i for i in items if i.get("name") == name]
+    if not matches:
+        return None
+    return max(matches, key=lambda i: i.get("date_created") or 0).get("id")
+
+
+def cmd_item_create(args):
+    body = {"name": args.name}
+    if args.assignee is not None:
+        body["assignee"] = args.assignee
+    token = load_token()
+    path = f"/checklist/{path_part(args.checklist_id)}/checklist_item"
+    resp = api_request("POST", path, token, body=body)
+    if args.json:
+        print_json(resp)
+        return
+    item_id = _resolve_item_id(resp, args.name)
+    if item_id:
+        print(f"created item '{args.name}' [item {item_id}] in checklist {args.checklist_id}")
+    else:
+        print(f"created item '{args.name}' in checklist {args.checklist_id}"
+              " (id not returned; see clickup task get)")
+
+
+def cmd_item_edit(args):
+    body = {}
+    parts = []
+    if args.name is not None:
+        body["name"] = args.name
+        parts.append(f"name='{args.name}'")
+    if args.resolved:
+        body["resolved"] = True
+        parts.append("resolved=true")
+    elif args.unresolved:
+        body["resolved"] = False
+        parts.append("resolved=false")
+    if args.parent is not None:
+        body["parent"] = args.parent
+        parts.append(f"parent={args.parent}")
+    elif args.no_parent:
+        body["parent"] = None
+        parts.append("parent=null")
+    if args.assignee is not None:
+        body["assignee"] = str(args.assignee)
+        parts.append(f"assignee={args.assignee}")
+    elif args.no_assignee:
+        body["assignee"] = None
+        parts.append("assignee=null")
+    if not body:
+        raise CliError(
+            "error: at least one change is required (--name, --resolved/--unresolved,"
+            " --parent/--no-parent, --assignee/--no-assignee)", EXIT_USAGE)
+    token = load_token()
+    path = f"/checklist/{path_part(args.checklist_id)}/checklist_item/{path_part(args.item_id)}"
+    resp = api_request("PUT", path, token, body=body)
+    if args.json:
+        print_json(resp)
+        return
+    print(f"updated item {args.item_id}: " + ", ".join(parts))
+
+
+def cmd_item_delete(args):
+    token = load_token()
+    task = get_task(args.task_id, args.workspace, token)
+    checklist, item = find_item(task, args.item_id)
+    subtree = item_subtree(checklist, item)
+    n_extra = max(0, len(subtree.get("items") or []) - 1)
+    if not args.json:
+        print(f"deleting from {args.task_id}:")
+        for line in format_checklist(subtree):
+            print(line)
+    path = f"/checklist/{path_part(checklist.get('id'))}/checklist_item/{path_part(args.item_id)}"
+    response = api_request("DELETE", path, token)
+    if args.json:
+        print_json({"deleted": subtree, "response": response})
+        return
+    extra = f" and {n_extra} sub-item(s)" if n_extra > 0 else ""
+    print(f"deleted item {args.item_id}{extra}")
 
 
 # ---------- argument parsing ----------
@@ -400,6 +713,13 @@ task ids:
   (the id in https://app.clickup.com/t/869abc123), is sent as ClickUp's
   internal id.
 
+checklists:
+  Checklist and checklist-item ids are UUIDs. They only come from `clickup
+  task get` (in the checklist and item lines). To delete a checklist or an
+  item you also pass the task id: the command reads the task, prints the
+  name and items it is about to remove, then sends the DELETE — so a wrong
+  id never causes a silent delete.
+
 output:
   Default output is compact and human-readable. --json prints the raw API
   response instead (pretty-printed JSON).
@@ -412,6 +732,8 @@ examples:
   clickup task get DEV-1234
   clickup task get DEV-1234 --description-only > DEV-1234.md
   clickup task update DEV-1234 --markdown-file DEV-1234.md
+  clickup tags add DEV-1234 "app release" "to discuss"
+  clickup item edit 9b1f... 7c4a... --resolved
 """
 
 
@@ -430,7 +752,8 @@ def add_common(parser):
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="clickup",
-        description="Read and update ClickUp tasks from the command line (ClickUp API v2).",
+        description="Read and update ClickUp tasks, their tags and checklists"
+                    " (ClickUp API v2).",
         epilog=ROOT_EPILOG, formatter_class=HelpFormatter)
     parser.add_argument("--json", action="store_true", default=False,
                         help="print the raw ClickUp API response as JSON instead of the compact view")
@@ -456,7 +779,7 @@ def build_parser():
                "  clickup task get DEV-1234 --description-only > DEV-1234.md\n"
                "  clickup task get DEV-1234 --download-attachments ./attachments",
         formatter_class=HelpFormatter)
-    get.add_argument("task_id", metavar="TASK_ID", help="custom id (DEV-1234) or internal id (869abc123)")
+    add_task_id(get)
     view = get.add_mutually_exclusive_group()
     view.add_argument("--no-description", action="store_true", help="omit the description")
     view.add_argument("--description-only", action="store_true",
@@ -479,11 +802,204 @@ def build_parser():
                "  clickup task update DEV-1234 --markdown-file DEV-1234.md\n"
                "  cat DEV-1234.md | clickup task update DEV-1234 --markdown-file -",
         formatter_class=HelpFormatter)
-    update.add_argument("task_id", metavar="TASK_ID", help="custom id (DEV-1234) or internal id (869abc123)")
+    add_task_id(update)
     update.add_argument("--markdown-file", required=True, metavar="PATH",
                         help="UTF-8 markdown file with the new description; - reads stdin")
     add_common(update)
     update.set_defaults(func=cmd_task_update)
+
+    tags = groups.add_parser("tags", help="list, add or remove tags on a task",
+                             description="List the tags defined in a Space; add or remove them on a"
+                                         " task. Names are matched case-insensitively against the"
+                                         " Space's names; an unknown name is refused unless --new is"
+                                         " passed.",
+                             epilog="examples:\n"
+                                    "  clickup tags list DEV-1234\n"
+                                    "  clickup tags add DEV-1234 'app release' 'to discuss'\n"
+                                    "  clickup tags remove DEV-1234 'to discuss'",
+                             formatter_class=HelpFormatter)
+    tags_cmds = tags.add_subparsers(dest="command", metavar="SUBCOMMAND", required=True)
+
+    tags_list = tags_cmds.add_parser(
+        "list", help="list a Space's tags (by task id or --space)",
+        description="List the tags defined in a ClickUp Space. Pass either the task id (its Space"
+                    " is read from the task) or --space ID.",
+        epilog="examples:\n"
+               "  clickup tags list DEV-1234\n"
+               "  clickup tags list --space 90120000003",
+        formatter_class=HelpFormatter)
+    tags_list.add_argument("task_id", nargs="?", metavar="TASK_ID", default=None,
+                           help="task whose Space is read; pass --space instead to skip the task read")
+    tags_list.add_argument("--space", metavar="ID", default=None,
+                           help="Space id to list tags from")
+    add_common(tags_list)
+    tags_list.set_defaults(func=cmd_tags_list)
+
+    tags_add = tags_cmds.add_parser(
+        "add", help="add one or more tags to a task (must exist in the Space, unless --new)",
+        description="Add one or more tags to a task. Each NAME is looked up case-insensitively in"
+                    " the task's Space; an unknown name refuses the whole call (exit 2, no write)"
+                    " and the hint lists the closest matches and how to list all Space tags. Pass"
+                    " --new to create a new Space tag (the call is then sent as-is). Names already"
+                    " on the task are still sent — the API handles duplicates.",
+        epilog="examples:\n"
+               "  clickup tags add DEV-1234 'app release' 'to discuss'\n"
+               "  clickup tags add DEV-1234 'new tag' --new",
+        formatter_class=HelpFormatter)
+    add_task_id(tags_add)
+    tags_add.add_argument("names", nargs="+", metavar="NAME",
+                          help="one or more tag names; matched against the Space's names")
+    tags_add.add_argument("--new", action="store_true",
+                          help="skip the Space lookup and send names as-is"
+                               " (creates a new Space tag if it didn't exist)")
+    add_common(tags_add)
+    tags_add.set_defaults(func=cmd_tags_add)
+
+    tags_remove = tags_cmds.add_parser(
+        "remove", help="remove one or more tags from a task (must currently be on it)",
+        description="Remove one or more tags from a task. Each NAME is matched case-insensitively"
+                    " against the task's current tags; an unknown name refuses the whole call"
+                    " (exit 2, no write) with a hint listing the task's current tags.",
+        epilog="examples:\n"
+               "  clickup tags remove DEV-1234 'to discuss'",
+        formatter_class=HelpFormatter)
+    add_task_id(tags_remove)
+    tags_remove.add_argument("names", nargs="+", metavar="NAME",
+                             help="one or more tag names currently on the task")
+    add_common(tags_remove)
+    tags_remove.set_defaults(func=cmd_tags_remove)
+
+    checklist = groups.add_parser("checklist", help="create, edit or delete a checklist",
+                                   description="Create, rename/reorder, or delete a checklist."
+                                               " Create takes a task id; edit and delete take the"
+                                               " checklist id (UUID, from `clickup task get`)."
+                                               " Delete also takes the task id and prints the"
+                                               " checklist it is about to remove before sending"
+                                               " the DELETE.",
+                                   epilog="examples:\n"
+                                          "  clickup checklist create DEV-1234 Notify\n"
+                                          "  clickup checklist edit 9b1fc... --name Renamed\n"
+                                          "  clickup checklist delete DEV-1234 9b1fc...",
+                                   formatter_class=HelpFormatter)
+    cl_cmds = checklist.add_subparsers(dest="command", metavar="SUBCOMMAND", required=True)
+
+    cl_create = cl_cmds.add_parser(
+        "create", help="create a checklist on a task",
+        description="Create a checklist on a task (custom or internal id).",
+        epilog="examples:\n  clickup checklist create DEV-1234 'Notify'",
+        formatter_class=HelpFormatter)
+    add_task_id(cl_create)
+    cl_create.add_argument("name", metavar="NAME", help="checklist name")
+    add_common(cl_create)
+    cl_create.set_defaults(func=cmd_checklist_create)
+
+    cl_edit = cl_cmds.add_parser(
+        "edit", help="rename or reorder a checklist",
+        description="Rename or change the position of an existing checklist.",
+        epilog="examples:\n"
+               "  clickup checklist edit 9b1fc... --name 'Notify'\n"
+               "  clickup checklist edit 9b1fc... --position 0",
+        formatter_class=HelpFormatter)
+    cl_edit.add_argument("checklist_id", metavar="CHECKLIST_ID",
+                         help="checklist id (UUID, from `clickup task get`)")
+    cl_edit.add_argument("--name", metavar="NAME", default=None, help="new name")
+    cl_edit.add_argument("--position", metavar="N", type=int, default=None,
+                         help="new position in the task's checklist list (0 = first)")
+    add_common(cl_edit)
+    cl_edit.set_defaults(func=cmd_checklist_edit)
+
+    cl_delete = cl_cmds.add_parser(
+        "delete", help="delete a checklist (prints what it deletes, then asks ClickUp)",
+        description="Delete a checklist. The task id is required so the command can print the"
+                    " checklist it is about to remove (with its items) before sending the DELETE."
+                    " A wrong checklist id is refused (exit 2, no DELETE) and the hint lists the"
+                    " task's current checklists."
+                    "\n--json prints `{\"deleted\": <checklist object>, \"response\": <raw body>}`.",
+        epilog="examples:\n"
+               "  clickup checklist delete DEV-1234 9b1fc...",
+        formatter_class=HelpFormatter)
+    add_task_id(cl_delete)
+    cl_delete.add_argument("checklist_id", metavar="CHECKLIST_ID",
+                           help="checklist id (UUID, from `clickup task get`)")
+    add_common(cl_delete)
+    cl_delete.set_defaults(func=cmd_checklist_delete)
+
+    item = groups.add_parser("item", help="create, edit or delete a checklist item",
+                             description="Create, edit, or delete a checklist item. Every edit and"
+                                         " the delete take the checklist id (and the item id for"
+                                         " edit/delete), all UUIDs from `clickup task get`."
+                                         " Delete also takes the task id and prints the item and"
+                                         " any nested children it is about to remove before"
+                                         " sending the DELETE.",
+                             epilog="examples:\n"
+                                    "  clickup item create 9b1fc... 'RO Slack'\n"
+                                    "  clickup item edit 9b1fc... 7c4a... --resolved\n"
+                                    "  clickup item delete DEV-1234 7c4a...",
+                             formatter_class=HelpFormatter)
+    item_cmds = item.add_subparsers(dest="command", metavar="SUBCOMMAND", required=True)
+
+    i_create = item_cmds.add_parser(
+        "create", help="create an item on a checklist",
+        description="Create a new item on a checklist. Nesting happens via `item edit --parent`,"
+                    " not on create.",
+        epilog="examples:\n  clickup item create 9b1fc... 'RO Slack'",
+        formatter_class=HelpFormatter)
+    i_create.add_argument("checklist_id", metavar="CHECKLIST_ID",
+                          help="checklist id (UUID, from `clickup task get`)")
+    i_create.add_argument("name", metavar="NAME", help="item name")
+    i_create.add_argument("--assignee", metavar="USER_ID", type=int, default=None,
+                          help="assign to this ClickUp user id")
+    add_common(i_create)
+    i_create.set_defaults(func=cmd_item_create)
+
+    i_edit = item_cmds.add_parser(
+        "edit", help="rename, resolve/unresolve, (un)assign or (un)nest an item",
+        description="Edit a checklist item. At least one of --name, --resolved/--unresolved,"
+                    " --parent/--no-parent, --assignee/--no-assignee is required.",
+        epilog="examples:\n"
+               "  clickup item edit 9b1fc... 7c4a... --resolved\n"
+               "  clickup item edit 9b1fc... 7c4a... --parent 1a2b...\n"
+               "  clickup item edit 9b1fc... 7c4a... --no-parent\n"
+               "  clickup item edit 9b1fc... 7c4a... --name 'RO Slack'",
+        formatter_class=HelpFormatter)
+    i_edit.add_argument("checklist_id", metavar="CHECKLIST_ID",
+                        help="checklist id (UUID, from `clickup task get`)")
+    i_edit.add_argument("item_id", metavar="ITEM_ID",
+                        help="item id (UUID, from `clickup task get`)")
+    i_edit.add_argument("--name", metavar="NAME", default=None, help="new name")
+    resolved = i_edit.add_mutually_exclusive_group()
+    resolved.add_argument("--resolved", action="store_true",
+                         help="mark the item as resolved")
+    resolved.add_argument("--unresolved", action="store_true",
+                          help="mark the item as not resolved")
+    parent = i_edit.add_mutually_exclusive_group()
+    parent.add_argument("--parent", metavar="ITEM_ID", default=None,
+                        help="nest under this item id (UUID)")
+    parent.add_argument("--no-parent", action="store_true",
+                        help="un-nest (only valid for a nested item)")
+    assignee = i_edit.add_mutually_exclusive_group()
+    assignee.add_argument("--assignee", metavar="USER_ID", default=None,
+                          help="assign to this ClickUp user id")
+    assignee.add_argument("--no-assignee", action="store_true",
+                          help="clear the assignee")
+    add_common(i_edit)
+    i_edit.set_defaults(func=cmd_item_edit)
+
+    i_delete = item_cmds.add_parser(
+        "delete", help="delete an item (prints what it deletes, then asks ClickUp)",
+        description="Delete a checklist item. The task id is required so the command can print the"
+                    " item (with any nested children) it is about to remove before sending the"
+                    " DELETE. A wrong item id is refused (exit 2, no DELETE) — see `clickup task"
+                    " get`."
+                    "\n--json prints `{\"deleted\": <subtree>, \"response\": <raw body>}`.",
+        epilog="examples:\n  clickup item delete DEV-1234 7c4a...",
+        formatter_class=HelpFormatter)
+    add_task_id(i_delete)
+    i_delete.add_argument("item_id", metavar="ITEM_ID",
+                          help="item id (UUID, from `clickup task get`)")
+    add_common(i_delete)
+    i_delete.set_defaults(func=cmd_item_delete)
+
     return parser
 
 
@@ -498,7 +1014,12 @@ def configure_streams():
 
 def main(argv=None):
     configure_streams()
-    args = build_parser().parse_args(argv)
+    try:
+        args = build_parser().parse_args(argv)
+    except SystemExit as exc:
+        # argparse exits on its own for usage errors (e.g. missing required flag,
+        # mutually-exclusive flags, bad int value); convert that to a return code.
+        return exc.code if isinstance(exc.code, int) else EXIT_USAGE
     try:
         args.func(args)
     except CliError as exc:
