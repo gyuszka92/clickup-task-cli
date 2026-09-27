@@ -1,0 +1,40 @@
+{
+  "comments": [
+    {
+      "id": "90120269517295",
+      "comment": [
+        {"text": "plain only"}
+      ],
+      "comment_text": "plain only",
+      "user": {"id": 2684875, "username": "Test User", "email": "test@example.com", "color": "", "initials": "TU", "profilePicture": null},
+      "resolved": true,
+      "assignee": {"id": 2684876, "username": "Other Person", "email": "other@example.com", "color": "", "initials": "OP", "profilePicture": null},
+      "group_assignee": null,
+      "assigned_by": {"id": 2684875, "username": "Test User", "email": "test@example.com", "color": "", "initials": "TU", "profilePicture": null},
+      "reactions": [],
+      "date": "1790535417407",
+      "reply_count": 0
+    },
+    {
+      "id": "90120269517292",
+      "comment": [
+        {"text": "rich "},
+        {"text": "bold", "attributes": {"bold": true}},
+        {"text": " "},
+        {"type": "tag"},
+        {"text": "\n"},
+        {"text": "item"},
+        {"text": "\n", "attributes": {"list": {"list": "bullet"}}},
+        {"text": "x = 1"},
+        {"text": "\n", "attributes": {"code-block": {"code-block": "plain"}}}
+      ],
+      "comment_text": "rich bold \nitem\nx = 1\n@Test User",
+      "user": {"id": 2684875, "username": "Test User", "email": "test@example.com", "color": "", "initials": "TU", "profilePicture": null},
+      "assignee": null,
+      "group_assignee": null,
+      "reactions": [],
+      "date": "1790535416763",
+      "reply_count": "2"
+    }
+  ]
+}

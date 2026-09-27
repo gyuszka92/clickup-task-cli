@@ -196,6 +196,7 @@ class SubprocessTests(unittest.TestCase):
             ["tags"], ["tags", "set"], ["tags", "list"], ["tags", "add"], ["tags", "remove"],
             ["checklist"], ["checklist", "create"], ["checklist", "edit"], ["checklist", "delete"],
             ["item"], ["item", "create"], ["item", "edit"], ["item", "delete"],
+            ["comment"], ["comment", "list"], ["comment", "thread"],
             ["attachment"], ["attachment", "upload"],
         )
         for args in cases:
@@ -864,6 +865,92 @@ class ResolverTests(unittest.TestCase):
         (err,), _ = self.resolve({"GET /team": (401, {}, refused)}, "Ann")
         self.assertEqual(err.exit_code, 2)
         self.assertIn("was refused (Nope [ACCESS_1, HTTP 401])", str(err))
+
+
+COMMENTS = json.loads((ROOT / "tests" / "fixtures" / "comments.json").read_text(encoding="utf-8"))
+
+
+def comment_page(start, count):
+    """`count` comments, newest first, with ids and dates counting down from `start`."""
+    return {"comments": [{"id": str(start - n), "date": str(1790000000000 + start - n),
+                          "comment": [{"text": f"c{start - n}\n"}],
+                          "user": {"username": "U"}} for n in range(count)]}
+
+
+class CommentReadTests(unittest.TestCase):
+    def test_list_prints_oldest_first_with_markdown(self):
+        routes = {"GET /task/DEV-1234/comment": (200, {}, json.dumps(COMMENTS).encode())}
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(["comment", "list", "DEV-1234"], srv.base)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, (
+            "[comment 90120269517292] Test User · 2026-09-27 18:56 UTC · 2 replies\n"
+            "  rich **bold** @Test User\n"
+            "  - item\n"
+            "  ```\n"
+            "  x = 1\n"
+            "  ```\n"
+            "\n"
+            "[comment 90120269517295] Test User · 2026-09-27 18:56 UTC · resolved"
+            " · assigned Other Person\n"
+            "  plain only\n"))
+        self.assertIn("custom_task_ids=true", srv.requests[0][1])
+
+    def test_list_flags_a_full_page(self):
+        routes = {"GET /task/869abc123/comment": (200, {}, json.dumps(comment_page(100, 25)).encode())}
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(["comment", "list", "869abc123"], srv.base)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out.startswith("[comment 76] U"), out[:40])
+        self.assertTrue(out.endswith("\nshowing the newest 25; --all for older comments\n"))
+        self.assertEqual(len(srv.requests), 1)
+
+    def test_list_all_follows_pages_until_a_short_one(self):
+        routes = {
+            "GET /task/869abc123/comment?start=1790000000076&start_id=76":
+                (200, {}, json.dumps(comment_page(76, 25)).encode()),
+            "GET /task/869abc123/comment?start=1790000000052&start_id=52":
+                (200, {}, json.dumps(comment_page(51, 3)).encode()),
+            "GET /task/869abc123/comment": (200, {}, json.dumps(comment_page(100, 25)).encode()),
+        }
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(["comment", "list", "869abc123", "--all"], srv.base)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(len(srv.requests), 3)
+            self.assertNotIn("showing the newest", out)
+            # The repeated boundary comment (76) is shown once; 100..49 minus nothing = 52 ids.
+            self.assertEqual(out.count("[comment "), 52)
+            self.assertTrue(out.startswith("[comment 49] U"), out[:40])
+            code, out, _ = run_main(["comment", "list", "869abc123", "--all", "--json"], srv.base)
+        self.assertEqual(len(json.loads(out)["comments"]), 52)
+
+    def test_list_all_stops_when_a_page_brings_nothing_new(self):
+        page = json.dumps(comment_page(100, 25)).encode()
+        with FakeServer({"GET /task/869abc123/comment": (200, {}, page)}) as srv:
+            code, out, err = run_main(["comment", "list", "869abc123", "--all"], srv.base)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(srv.requests), 2)
+
+    def test_empty_list_and_thread(self):
+        empty = json.dumps({"comments": []}).encode()
+        with FakeServer({"GET /": (200, {}, empty)}) as srv:
+            self.assertEqual(run_main(["comment", "list", "DEV-1"], srv.base)[1], "(no comments)\n")
+            self.assertEqual(run_main(["comment", "thread", "5"], srv.base)[1], "(no replies)\n")
+
+    def test_thread_prints_replies_oldest_first(self):
+        routes = {"GET /comment/5/reply": (200, {}, json.dumps(comment_page(9, 2)).encode())}
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(["comment", "thread", "5"], srv.base)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "[comment 8] U · 2026-09-21 14:13 UTC\n  c8\n\n"
+                              "[comment 9] U · 2026-09-21 14:13 UTC\n  c9\n")
+
+    def test_comment_id_must_be_a_number(self):
+        with FakeServer({}) as srv:
+            code, _, err = run_main(["comment", "thread", "DEV-1"], srv.base)
+        self.assertEqual(code, 2)
+        self.assertIn("is not a comment id", err)
+        self.assertEqual(srv.requests, [])
 
 
 class UploadTests(unittest.TestCase):

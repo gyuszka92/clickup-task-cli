@@ -496,6 +496,35 @@ def blocks_to_text(segments, names=()):
     return text + current
 
 
+def _count(value):
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def format_comment(comment):
+    try:
+        date = time.strftime("%Y-%m-%d %H:%M", time.gmtime(int(comment.get("date")) / 1000)) + " UTC"
+    except (TypeError, ValueError):
+        date = "?"
+    parts = [f"[comment {comment.get('id')}] {(comment.get('user') or {}).get('username', '?')}",
+             date]
+    if comment.get("resolved"):
+        parts.append("resolved")
+    if comment.get("assignee"):
+        parts.append(f"assigned {comment['assignee'].get('username') or comment['assignee'].get('id')}")
+    replies = _count(comment.get("reply_count"))
+    if replies:
+        parts.append(f"{replies} {'reply' if replies == 1 else 'replies'}")
+    body = blocks_to_text(comment.get("comment"), bare_tag_names(comment))
+    if not body.strip():
+        body = comment.get("comment_text") or ""
+    lines = [" · ".join(parts)]
+    lines += [f"  {line}" if line else "" for line in body.rstrip("\n").split("\n")]
+    return lines
+
+
 # ---------- users ----------
 
 USER_HINT = "hint: use @[me] or a numeric ClickUp user id"
@@ -1098,6 +1127,72 @@ def cmd_item_delete(args):
     print(f"deleted item {args.item_id}{extra}")
 
 
+# ---------- comment commands ----------
+
+COMMENT_PAGE = 25
+MAX_COMMENT_PAGES = 400
+
+
+def fetch_task_comments(task_id, workspace, token, all_pages):
+    """A task's comments, newest first, and whether older ones were left unread."""
+    path = f"/task/{path_part(task_id)}/comment"
+    query = task_query(task_id, workspace)
+    page = (api_request("GET", path, token, query=query) or {}).get("comments") or []
+    comments = list(page)
+    seen = {str(c.get("id")) for c in comments}
+    for _ in range(MAX_COMMENT_PAGES):
+        if not all_pages or len(page) < COMMENT_PAGE:
+            break
+        # ClickUp pages backwards from a comment: `start` and `start_id` must go together.
+        last = page[-1]
+        page = (api_request("GET", path, token,
+                            query=dict(query, start=last.get("date"), start_id=last.get("id")))
+                or {}).get("comments") or []
+        new = [c for c in page if str(c.get("id")) not in seen]
+        if not new:
+            break
+        seen.update(str(c.get("id")) for c in new)
+        comments.extend(new)
+    return comments, not all_pages and len(comments) >= COMMENT_PAGE
+
+
+def fetch_replies(comment_id, token):
+    path = f"/comment/{path_part(comment_id)}/reply"
+    return (api_request("GET", path, token) or {}).get("comments") or []
+
+
+def print_comments(comments):
+    for n, comment in enumerate(reversed(comments)):
+        if n:
+            print()
+        print("\n".join(format_comment(comment)))
+
+
+def cmd_comment_list(args):
+    token = load_token()
+    comments, more = fetch_task_comments(args.task_id, args.workspace, token, args.all)
+    if args.json:
+        print_json({"comments": comments})
+        return
+    if not comments:
+        print("(no comments)")
+        return
+    print_comments(comments)
+    if more:
+        print(f"\nshowing the newest {COMMENT_PAGE}; --all for older comments")
+
+
+def cmd_comment_thread(args):
+    replies = fetch_replies(args.comment_id, load_token())
+    if args.json:
+        print_json({"comments": replies})
+        return
+    if not replies:
+        print("(no replies)")
+        return
+    print_comments(replies)
+
+
 # ---------- argument parsing ----------
 
 ROOT_EPILOG = f"""\
@@ -1148,6 +1243,27 @@ examples:
 
 
 HelpFormatter = argparse.RawDescriptionHelpFormatter
+
+COMMENT_DESCRIPTION = """\
+Read a task's comments and the replies under a comment. Comment ids are the
+numbers shown as [comment N] by `comment list`."""
+
+COMMENT_EPILOG = """\
+examples:
+  clickup comment list DEV-1234
+  clickup comment thread 90120269517292"""
+
+
+def comment_id_arg(value):
+    if not value.isdigit():
+        raise argparse.ArgumentTypeError(
+            f"'{value}' is not a comment id (a number, shown as [comment N] by `comment list`)")
+    return value
+
+
+def add_comment_id(parser):
+    parser.add_argument("comment_id", metavar="COMMENT_ID", type=comment_id_arg,
+                        help="comment id (a number, from `clickup comment list`)")
 
 
 def add_common(parser):
@@ -1426,6 +1542,39 @@ def build_parser():
                           help="item id (UUID, from `clickup task get`)")
     add_common(i_delete)
     i_delete.set_defaults(func=cmd_item_delete)
+
+    comment = groups.add_parser(
+        "comment", help="read a task's comments and a comment's replies",
+        description=COMMENT_DESCRIPTION, epilog=COMMENT_EPILOG, formatter_class=HelpFormatter)
+    cm_cmds = comment.add_subparsers(dest="command", metavar="SUBCOMMAND", required=True)
+
+    cm_list = cm_cmds.add_parser(
+        "list", help="show a task's comments, oldest first",
+        description="Show a task's comments, oldest first: id, author, date (UTC), resolved and"
+                    " assigned state, reply count, and the text rendered as markdown. Replies are"
+                    " not included; read them with `comment thread`. Without --all only the newest"
+                    f" {COMMENT_PAGE} comments are read, and a last line says when there are more."
+                    "\n--json prints `{\"comments\": [...]}` in ClickUp's order (newest first).",
+        epilog="examples:\n"
+               "  clickup comment list DEV-1234\n"
+               "  clickup comment list DEV-1234 --all",
+        formatter_class=HelpFormatter)
+    add_task_id(cm_list)
+    cm_list.add_argument("--all", action="store_true",
+                         help=f"read every page, not only the newest {COMMENT_PAGE} comments")
+    add_common(cm_list)
+    cm_list.set_defaults(func=cmd_comment_list)
+
+    cm_thread = cm_cmds.add_parser(
+        "thread", help="show the replies under a comment, oldest first",
+        description="Show the threaded replies under a comment, oldest first. The comment itself"
+                    " is not repeated (see `comment list`)."
+                    "\n--json prints `{\"comments\": [...]}` in ClickUp's order (newest first).",
+        epilog="examples:\n  clickup comment thread 90120269517292",
+        formatter_class=HelpFormatter)
+    add_comment_id(cm_thread)
+    add_common(cm_thread)
+    cm_thread.set_defaults(func=cmd_comment_thread)
 
     attachment = groups.add_parser(
         "attachment", help="upload a file to a task",
