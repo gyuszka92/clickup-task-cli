@@ -196,6 +196,7 @@ class SubprocessTests(unittest.TestCase):
             ["tags"], ["tags", "set"], ["tags", "list"], ["tags", "add"], ["tags", "remove"],
             ["checklist"], ["checklist", "create"], ["checklist", "edit"], ["checklist", "delete"],
             ["item"], ["item", "create"], ["item", "edit"], ["item", "delete"],
+            ["attachment"], ["attachment", "upload"],
         )
         for args in cases:
             result = run_cli(*args, "--help")
@@ -709,6 +710,58 @@ class LookupTests(unittest.TestCase):
         lines = clickup.format_checklist(wrapped)
         self.assertEqual(lines[1:], ["    [ ] HU Slack  [item it-2]",
                                      "      [ ] HU channel  [item it-3]"])
+
+
+class UploadTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.file = self.dir / "shot 1.png"
+        self.data = b"\x89PNG\r\n\x1a\n" + bytes(range(256))
+        self.file.write_bytes(self.data)
+
+    def test_upload_sends_multipart_by_custom_id(self):
+        resp = json.dumps({"id": "att-1.png", "title": "shot 1.png",
+                           "url": "https://t.example/att-1.png"}).encode()
+        with FakeServer({"POST /task/DEV-1234/attachment": (200, {}, resp)}) as srv:
+            code, out, err = run_main(["attachment", "upload", "DEV-1234", str(self.file)],
+                                      srv.base)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "uploaded shot 1.png · attachment att-1.png"
+                              " · https://t.example/att-1.png\n")
+        method, path, headers, sent = srv.requests[0]
+        self.assertIn("custom_task_ids=true", path)
+        self.assertIn("team_id=1234567", path)
+        content_type = headers["Content-Type"]
+        self.assertTrue(content_type.startswith("multipart/form-data; boundary="), content_type)
+        boundary = content_type.split("boundary=", 1)[1].encode()
+        self.assertTrue(sent.startswith(b"--" + boundary + b"\r\n"))
+        self.assertTrue(sent.endswith(b"\r\n--" + boundary + b"--\r\n"))
+        self.assertIn(b'name="attachment"; filename="shot 1.png"', sent)
+        self.assertIn(b"Content-Type: image/png\r\n\r\n" + self.data + b"\r\n", sent)
+        self.assertNotIn(str(self.dir).encode(), sent)
+
+    def test_upload_by_internal_id_has_no_custom_id_query(self):
+        with FakeServer({"POST /task/869abc123/attachment": (200, {}, b"{}")}) as srv:
+            code, _, err = run_main(["attachment", "upload", "869abc123", str(self.file)],
+                                    srv.base)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("custom_task_ids", srv.requests[0][1])
+
+    def test_missing_file_is_a_usage_error_without_request(self):
+        with FakeServer({}) as srv:
+            code, _, err = run_main(["attachment", "upload", "DEV-1234",
+                                     str(self.dir / "missing.png")], srv.base)
+        self.assertEqual(code, 2)
+        self.assertIn("cannot read", err)
+        self.assertEqual(srv.requests, [])
+
+    def test_missing_file_is_checked_before_the_token(self):
+        result = run_cli("attachment", "upload", "DEV-1", str(self.dir / "missing.png"))
+        self.assertEqual(result.returncode, 2, result.stderr)
+
+    def test_multipart_filename_is_quoted_safely(self):
+        body, _ = clickup.build_multipart("attachment", 'dir/a\r\n"b".txt', b"x", "text/plain")
+        self.assertIn(b'filename="a\\"b\\".txt"', body)
 
 
 class DownloadTests(unittest.TestCase):

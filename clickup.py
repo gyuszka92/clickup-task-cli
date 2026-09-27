@@ -4,6 +4,7 @@
 import argparse
 import difflib
 import json
+import mimetypes
 import os
 import re
 import socket
@@ -12,6 +13,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
 API_BASE = "https://api.clickup.com/api/v2"
@@ -122,7 +124,9 @@ def format_api_error(status, body, path):
     return ApiError(message, status=status, ecode=ecode)
 
 
-def api_request(method, path, token, query=None, body=None):
+def api_request(method, path, token, query=None, body=None, raw=None):
+    """`body` is sent as JSON; `raw` is a ready-made `(bytes, content_type)` pair instead."""
+    assert body is None or raw is None, "pass body or raw, not both"
     url = API_BASE + path
     if query:
         url += "?" + urllib.parse.urlencode(query)
@@ -131,6 +135,8 @@ def api_request(method, path, token, query=None, body=None):
     if body is not None:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
+    elif raw is not None:
+        data, headers["Content-Type"] = raw
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
@@ -354,6 +360,36 @@ def _fetch_to_file(url, target):
         part.unlink(missing_ok=True)
         raise CliError(f"download failed: {getattr(exc, 'strerror', None) or exc}")
     return written, content_type
+
+
+def build_multipart(field, filename, data, mime):
+    """Return `(body, content_type)` for a multipart/form-data upload of one file."""
+    boundary = uuid.uuid4().hex
+    name = os.path.basename(filename).replace("\r", "").replace("\n", "").replace('"', '\\"')
+    head = (f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{field}"; filename="{name}"\r\n'
+            f"Content-Type: {mime}\r\n\r\n").encode("utf-8")
+    body = head + data + f"\r\n--{boundary}--\r\n".encode("ascii")
+    return body, f"multipart/form-data; boundary={boundary}"
+
+
+def cmd_attachment_upload(args):
+    path = Path(args.path)
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise CliError(f"error: cannot read {args.path}: {exc.strerror or exc}", EXIT_USAGE)
+    mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    token = load_token()
+    resp = api_request("POST", f"/task/{path_part(args.task_id)}/attachment", token,
+                       query=task_query(args.task_id, args.workspace),
+                       raw=build_multipart("attachment", path.name, data, mime))
+    if args.json:
+        print_json(resp)
+        return
+    resp = resp or {}
+    print(f"uploaded {resp.get('title', path.name)} · attachment {resp.get('id', '?')}"
+          f" · {resp.get('url', '(no url)')}")
 
 
 # ---------- commands ----------
@@ -1102,6 +1138,28 @@ def build_parser():
                           help="item id (UUID, from `clickup task get`)")
     add_common(i_delete)
     i_delete.set_defaults(func=cmd_item_delete)
+
+    attachment = groups.add_parser(
+        "attachment", help="upload a file to a task",
+        description="Upload a local file to a task as an attachment. (To list or download a"
+                    " task's attachments, use `clickup task get`.)",
+        epilog="examples:\n  clickup attachment upload DEV-1234 ./screenshot.png",
+        formatter_class=HelpFormatter)
+    att_cmds = attachment.add_subparsers(dest="command", metavar="SUBCOMMAND", required=True)
+
+    att_upload = att_cmds.add_parser(
+        "upload", help="upload a local file to a task as an attachment",
+        description="Upload one local file to a task as an attachment. The attachment is named"
+                    " after the file's base name; its type is guessed from the extension."
+                    " Prints the new attachment's name, id and URL.",
+        epilog="examples:\n"
+               "  clickup attachment upload DEV-1234 ./screenshot.png\n"
+               "  clickup attachment upload 869abc123 ./export.csv --json",
+        formatter_class=HelpFormatter)
+    add_task_id(att_upload)
+    att_upload.add_argument("path", metavar="PATH", help="the local file to upload")
+    add_common(att_upload)
+    att_upload.set_defaults(func=cmd_attachment_upload)
 
     return parser
 
