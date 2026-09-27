@@ -782,7 +782,8 @@ def cmd_task_get(args):
                              sys.stderr if machine_output else sys.stdout)
 
 
-def read_markdown(path):
+def read_markdown(path, empty_message="error: refusing to push an empty description (it would"
+                                      " wipe the task's description)"):
     try:
         raw = sys.stdin.buffer.read() if path == "-" else Path(path).read_bytes()
     except OSError as exc:
@@ -792,8 +793,7 @@ def read_markdown(path):
     except UnicodeDecodeError:
         raise CliError(f"error: {path if path != '-' else 'stdin'} is not valid UTF-8", EXIT_USAGE)
     if not text.strip():
-        raise CliError("error: refusing to push an empty description (it would wipe the task's"
-                       " description)", EXIT_USAGE)
+        raise CliError(empty_message, EXIT_USAGE)
     return text
 
 
@@ -1193,6 +1193,47 @@ def cmd_comment_thread(args):
     print_comments(replies)
 
 
+def read_comment_blocks(path, resolve):
+    text = read_markdown(path, "error: refusing to post an empty comment")
+    return markdown_to_blocks(text, resolve)
+
+
+def dry_run(method, path, body):
+    print_json(body)
+    print(f"dry run: nothing sent ({method} {path})", file=sys.stderr)
+
+
+def cmd_comment_create(args):
+    if bool(args.task_id) == bool(args.reply_to):
+        raise CliError("error: pass either TASK_ID (a new comment) or --reply-to COMMENT_ID"
+                       " (a reply), not both or neither", EXIT_USAGE)
+    resolve = user_resolver(args.workspace)
+    # ClickUp appends a `comment_text` sent alongside `comment` as extra plain text.
+    body = {"comment": read_comment_blocks(args.file, resolve), "notify_all": args.notify_all}
+    if args.assign:
+        body["assignee"] = resolve(args.assign)
+    if args.reply_to:
+        path, query = f"/comment/{path_part(args.reply_to)}/reply", None
+    else:
+        path, query = (f"/task/{path_part(args.task_id)}/comment",
+                       task_query(args.task_id, args.workspace))
+    if args.dry_run:
+        dry_run("POST", path, body)
+        return
+    resp = api_request("POST", path, load_token(), query=query, body=body)
+    if args.json:
+        print_json(resp)
+        return
+    new_id = (resp or {}).get("id")
+    target = f"replied to comment {args.reply_to}" if args.reply_to else f"commented on {args.task_id}"
+    if new_id:
+        print(f"{target} · comment {new_id}")
+    else:
+        where = (f"clickup comment thread {args.reply_to}" if args.reply_to
+                 else f"clickup comment list {args.task_id}")
+        print(f"{target} · comment id not returned; see {where}")
+
+
 # ---------- argument parsing ----------
 
 ROOT_EPILOG = f"""\
@@ -1245,13 +1286,33 @@ examples:
 HelpFormatter = argparse.RawDescriptionHelpFormatter
 
 COMMENT_DESCRIPTION = """\
-Read a task's comments and the replies under a comment. Comment ids are the
-numbers shown as [comment N] by `comment list`."""
+Read a task's comments and the replies under a comment; post a comment or a
+reply. Comment ids are the numbers shown as [comment N] by `comment list`.
+
+comment text:
+  A comment is written as a UTF-8 markdown file and posted as ClickUp rich
+  text. Supported: **bold**, *italic* or _italic_, `inline code`,
+  [link text](https://url), fenced ``` code blocks, and lines starting with
+  "- " or "* " (bullet), "1. " (numbered), "- [ ] " / "- [x] " (checkbox).
+  Anything else (headings, tables, images, nested lists) is posted as the
+  literal text, never dropped.
+
+mentions:
+  @[me], @[<numeric user id>] or @[<email or username>] mentions a person. A
+  bare @word stays plain text. Names and emails need a token that can list the
+  workspace's members; a guest's token cannot, so use @[me] or the numeric id.
+  --assign takes the same values without the brackets.
+
+Always check a comment with --dry-run first: it prints the exact request body
+and sends nothing. A posted comment notifies the task's assignees and watchers
+(ClickUp always does); --notify-all also notifies the author."""
 
 COMMENT_EPILOG = """\
 examples:
   clickup comment list DEV-1234
-  clickup comment thread 90120269517292"""
+  clickup comment thread 90120269517292
+  clickup comment create DEV-1234 --file note.md --dry-run
+  clickup comment create --reply-to 90120269517292 --file reply.md"""
 
 
 def comment_id_arg(value):
@@ -1264,6 +1325,15 @@ def comment_id_arg(value):
 def add_comment_id(parser):
     parser.add_argument("comment_id", metavar="COMMENT_ID", type=comment_id_arg,
                         help="comment id (a number, from `clickup comment list`)")
+
+
+def add_comment_write_args(parser, file_required=True):
+    parser.add_argument("--file", required=file_required, metavar="PATH",
+                        help="UTF-8 markdown file with the comment text; - reads stdin")
+    parser.add_argument("--assign", metavar="USER", default=None,
+                        help="assign the comment to me, a numeric user id, or an email/username")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="print the exact request body and send nothing")
 
 
 def add_common(parser):
@@ -1544,7 +1614,7 @@ def build_parser():
     i_delete.set_defaults(func=cmd_item_delete)
 
     comment = groups.add_parser(
-        "comment", help="read a task's comments and a comment's replies",
+        "comment", help="read or post task comments and replies",
         description=COMMENT_DESCRIPTION, epilog=COMMENT_EPILOG, formatter_class=HelpFormatter)
     cm_cmds = comment.add_subparsers(dest="command", metavar="SUBCOMMAND", required=True)
 
@@ -1575,6 +1645,28 @@ def build_parser():
     add_comment_id(cm_thread)
     add_common(cm_thread)
     cm_thread.set_defaults(func=cmd_comment_thread)
+
+    cm_create = cm_cmds.add_parser(
+        "create", help="post a comment on a task, or a reply under a comment",
+        description="Post a comment on a task (TASK_ID), or a threaded reply under a comment"
+                    " (--reply-to COMMENT_ID), from a markdown file. See `clickup comment --help`"
+                    " for the supported markdown and the mention syntax. Check it with --dry-run"
+                    " first: that prints the exact request body and sends nothing.",
+        epilog="examples:\n"
+               "  clickup comment create DEV-1234 --file note.md --dry-run\n"
+               "  clickup comment create DEV-1234 --file note.md --assign me\n"
+               "  clickup comment create --reply-to 90120269517292 --file reply.md",
+        formatter_class=HelpFormatter)
+    cm_create.add_argument("task_id", nargs="?", metavar="TASK_ID", default=None,
+                           help="custom id (DEV-1234) or internal id (869abc123) to comment on")
+    cm_create.add_argument("--reply-to", metavar="COMMENT_ID", type=comment_id_arg, default=None,
+                           help="post a reply under this comment instead of a new comment")
+    add_comment_write_args(cm_create)
+    cm_create.add_argument("--notify-all", action="store_true",
+                           help="also notify the comment's author (the token owner); the task's"
+                                " assignees and watchers are notified either way")
+    add_common(cm_create)
+    cm_create.set_defaults(func=cmd_comment_create)
 
     attachment = groups.add_parser(
         "attachment", help="upload a file to a task",

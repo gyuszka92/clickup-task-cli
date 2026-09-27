@@ -196,7 +196,7 @@ class SubprocessTests(unittest.TestCase):
             ["tags"], ["tags", "set"], ["tags", "list"], ["tags", "add"], ["tags", "remove"],
             ["checklist"], ["checklist", "create"], ["checklist", "edit"], ["checklist", "delete"],
             ["item"], ["item", "create"], ["item", "edit"], ["item", "delete"],
-            ["comment"], ["comment", "list"], ["comment", "thread"],
+            ["comment"], ["comment", "list"], ["comment", "thread"], ["comment", "create"],
             ["attachment"], ["attachment", "upload"],
         )
         for args in cases:
@@ -950,6 +950,88 @@ class CommentReadTests(unittest.TestCase):
             code, _, err = run_main(["comment", "thread", "DEV-1"], srv.base)
         self.assertEqual(code, 2)
         self.assertIn("is not a comment id", err)
+        self.assertEqual(srv.requests, [])
+
+
+CREATED = json.dumps({"id": 901, "hist_id": "h", "date": 1}).encode()
+
+
+class CommentWriteTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+
+    def md(self, text):
+        path = self.dir / "c.md"
+        path.write_bytes(text.encode("utf-8"))
+        return str(path)
+
+    def test_create_posts_rich_text_without_notifying(self):
+        routes = {"POST /task/DEV-1234/comment": (200, {}, CREATED)}
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(["comment", "create", "DEV-1234", "--file",
+                                       self.md("hi **there** @[42]\n")], srv.base)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "commented on DEV-1234 · comment 901\n")
+        _, path, _, sent = srv.requests[0]
+        self.assertIn("custom_task_ids=true", path)
+        self.assertEqual(json.loads(sent.decode("utf-8")), {
+            "comment": [{"text": "hi "}, {"text": "there", "attributes": {"bold": True}},
+                        {"text": " "}, {"type": "tag", "user": {"id": 42}}, {"text": "\n"}],
+            "notify_all": False})
+
+    def test_reply_with_assign_me_and_notify_all(self):
+        routes = {"GET /user": (200, {}, b'{"user": {"id": 7}}'),
+                  "POST /comment/55/reply": (200, {}, CREATED)}
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(["comment", "create", "--reply-to", "55", "--file",
+                                       self.md("ok\n"), "--assign", "me", "--notify-all"],
+                                      srv.base)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "replied to comment 55 · comment 901\n")
+        self.assertEqual(json.loads(srv.requests[-1][3].decode("utf-8")),
+                         {"comment": [{"text": "ok\n"}], "notify_all": True, "assignee": 7})
+
+    def test_reply_without_id_points_to_the_thread(self):
+        with FakeServer({"POST /comment/55/reply": (200, {}, b"{}")}) as srv:
+            code, out, err = run_main(["comment", "create", "--reply-to", "55", "--file",
+                                       self.md("ok\n")], srv.base)
+        self.assertEqual(code, 0, err)
+        self.assertIn("see clickup comment thread 55", out)
+
+    def test_dry_run_prints_body_and_sends_nothing(self):
+        with FakeServer({}) as srv:
+            code, out, err = run_main(["comment", "create", "DEV-1234", "--file",
+                                       self.md("- a\n"), "--dry-run"], srv.base)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {"comment": [
+            {"text": "a"}, {"text": "\n", "attributes": {"list": {"list": "bullet"}}}],
+            "notify_all": False})
+        self.assertEqual(err, "dry run: nothing sent (POST /task/DEV-1234/comment)\n")
+        self.assertEqual(srv.requests, [])
+
+    def test_dry_run_needs_no_token_without_lookups(self):
+        result = run_cli("comment", "create", "DEV-1", "--file", self.md("x\n"), "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_dry_run_still_resolves_mentions_with_reads_only(self):
+        routes = {"GET /user": (200, {}, b'{"user": {"id": 7}}')}
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(["comment", "create", "DEV-1", "--file",
+                                       self.md("@[me]\n"), "--dry-run"], srv.base)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["comment"][0], {"type": "tag", "user": {"id": 7}})
+        self.assertEqual([r[0] for r in srv.requests], ["GET"])
+
+    def test_target_errors_and_empty_file(self):
+        with FakeServer({}) as srv:
+            for argv in (["comment", "create", "--file", self.md("x")],
+                         ["comment", "create", "DEV-1", "--reply-to", "5", "--file", self.md("x")],
+                         ["comment", "create", "DEV-1", "--file", self.md(" \n")],
+                         ["comment", "create", "DEV-1"]):
+                code, _, err = run_main(argv, srv.base)
+                self.assertEqual(code, 2, argv)
+            self.assertIn("empty comment", run_main(
+                ["comment", "create", "DEV-1", "--file", self.md("\n")], srv.base)[2])
         self.assertEqual(srv.requests, [])
 
 
