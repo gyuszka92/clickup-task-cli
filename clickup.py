@@ -1234,6 +1234,38 @@ def cmd_comment_create(args):
         print(f"{target} · comment id not returned; see {where}")
 
 
+def cmd_comment_edit(args):
+    # ClickUp's PUT leaves out-of-body fields as they are, so only the requested changes are sent.
+    if args.assign and args.unassign:
+        raise CliError("error: --assign and --unassign cannot be used together", EXIT_USAGE)
+    resolve = user_resolver(args.workspace)
+    body, changes = {}, []
+    if args.file:
+        body["comment"] = read_comment_blocks(args.file, resolve)
+        changes.append("text")
+    if args.resolve or args.unresolve:
+        body["resolved"] = bool(args.resolve)
+        changes.append(f"resolved={'true' if args.resolve else 'false'}")
+    if args.assign:
+        body["assignee"] = resolve(args.assign)
+        changes.append(f"assignee={body['assignee']}")
+    elif args.unassign:
+        body["assignee"] = 0  # null is ignored; 0 clears the assignee
+        changes.append("unassigned")
+    if not body:
+        raise CliError("error: nothing to change; pass --file, --resolve/--unresolve or"
+                       " --assign/--unassign", EXIT_USAGE)
+    path = f"/comment/{path_part(args.comment_id)}"
+    if args.dry_run:
+        dry_run("PUT", path, body)
+        return
+    resp = api_request("PUT", path, load_token(), body=body)
+    if args.json:
+        print_json(resp)
+        return
+    print(f"edited comment {args.comment_id}: " + ", ".join(changes))
+
+
 # ---------- argument parsing ----------
 
 ROOT_EPILOG = f"""\
@@ -1667,6 +1699,27 @@ def build_parser():
                                 " assignees and watchers are notified either way")
     add_common(cm_create)
     cm_create.set_defaults(func=cmd_comment_create)
+
+    cm_edit = cm_cmds.add_parser(
+        "edit", help="replace a comment's text, resolve/unresolve, assign/unassign it",
+        description="Change a comment or reply: replace its text from a markdown file, mark it"
+                    " resolved or not, assign or unassign it. Only what you pass is changed; the"
+                    " rest (text, resolved state, assignee) stays as it is. --dry-run prints the"
+                    " exact request body and sends nothing.",
+        epilog="examples:\n"
+               "  clickup comment edit 90120269517292 --file note.md --dry-run\n"
+               "  clickup comment edit 90120269517292 --resolve\n"
+               "  clickup comment edit 90120269517292 --assign me\n"
+               "  clickup comment edit 90120269517292 --unassign",
+        formatter_class=HelpFormatter)
+    add_comment_id(cm_edit)
+    add_comment_write_args(cm_edit, file_required=False)
+    state = cm_edit.add_mutually_exclusive_group()
+    state.add_argument("--resolve", action="store_true", help="mark the comment resolved")
+    state.add_argument("--unresolve", action="store_true", help="mark the comment not resolved")
+    cm_edit.add_argument("--unassign", action="store_true", help="clear the comment's assignee")
+    add_common(cm_edit)
+    cm_edit.set_defaults(func=cmd_comment_edit)
 
     attachment = groups.add_parser(
         "attachment", help="upload a file to a task",

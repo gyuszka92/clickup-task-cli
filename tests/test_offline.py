@@ -197,6 +197,7 @@ class SubprocessTests(unittest.TestCase):
             ["checklist"], ["checklist", "create"], ["checklist", "edit"], ["checklist", "delete"],
             ["item"], ["item", "create"], ["item", "edit"], ["item", "delete"],
             ["comment"], ["comment", "list"], ["comment", "thread"], ["comment", "create"],
+            ["comment", "edit"],
             ["attachment"], ["attachment", "upload"],
         )
         for args in cases:
@@ -956,7 +957,7 @@ class CommentReadTests(unittest.TestCase):
 CREATED = json.dumps({"id": 901, "hist_id": "h", "date": 1}).encode()
 
 
-class CommentWriteTests(unittest.TestCase):
+class TempMarkdown:
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
 
@@ -965,6 +966,8 @@ class CommentWriteTests(unittest.TestCase):
         path.write_bytes(text.encode("utf-8"))
         return str(path)
 
+
+class CommentWriteTests(TempMarkdown, unittest.TestCase):
     def test_create_posts_rich_text_without_notifying(self):
         routes = {"POST /task/DEV-1234/comment": (200, {}, CREATED)}
         with FakeServer(routes) as srv:
@@ -1033,6 +1036,53 @@ class CommentWriteTests(unittest.TestCase):
             self.assertIn("empty comment", run_main(
                 ["comment", "create", "DEV-1", "--file", self.md("\n")], srv.base)[2])
         self.assertEqual(srv.requests, [])
+
+
+class CommentEditTests(TempMarkdown, unittest.TestCase):
+    def edit(self, *argv, routes=None):
+        with FakeServer(routes or {"PUT /comment/55": (200, {}, b"{}")}) as srv:
+            code, out, err = run_main(["comment", "edit", "55", *argv], srv.base)
+        return code, out, err, srv.requests
+
+    def test_resolve_sends_only_resolved(self):
+        code, out, err, requests = self.edit("--resolve")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "edited comment 55: resolved=true\n")
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(json.loads(requests[0][3].decode("utf-8")), {"resolved": True})
+
+    def test_text_unresolve_and_unassign(self):
+        code, out, err, requests = self.edit("--file", self.md("*new*\n"), "--unresolve",
+                                             "--unassign")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "edited comment 55: text, resolved=false, unassigned\n")
+        self.assertEqual(json.loads(requests[0][3].decode("utf-8")), {
+            "comment": [{"text": "new", "attributes": {"italic": True}}, {"text": "\n"}],
+            "resolved": False, "assignee": 0})
+
+    def test_assign_numeric(self):
+        code, out, err, requests = self.edit("--assign", "42")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(requests[0][3].decode("utf-8")), {"assignee": 42})
+
+    def test_dry_run_sends_nothing(self):
+        code, out, err, requests = self.edit("--resolve", "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {"resolved": True})
+        self.assertEqual(err, "dry run: nothing sent (PUT /comment/55)\n")
+        self.assertEqual(requests, [])
+
+    def test_usage_errors_send_nothing(self):
+        for argv in ([], ["--resolve", "--unresolve"], ["--assign", "me", "--unassign"]):
+            code, _, _, requests = self.edit(*argv)
+            self.assertEqual(code, 2, argv)
+            self.assertEqual(requests, [], argv)
+
+    def test_unknown_comment_is_an_api_error(self):
+        missing = json.dumps({"err": "Comment not found", "ECODE": "OAUTH_066"}).encode()
+        code, _, err, _ = self.edit("--resolve", routes={"PUT /comment/55": (404, {}, missing)})
+        self.assertEqual(code, 1)
+        self.assertIn("Comment not found", err)
 
 
 class UploadTests(unittest.TestCase):
