@@ -197,7 +197,7 @@ class SubprocessTests(unittest.TestCase):
             ["checklist"], ["checklist", "create"], ["checklist", "edit"], ["checklist", "delete"],
             ["item"], ["item", "create"], ["item", "edit"], ["item", "delete"],
             ["comment"], ["comment", "list"], ["comment", "thread"], ["comment", "create"],
-            ["comment", "edit"],
+            ["comment", "edit"], ["comment", "delete"],
             ["attachment"], ["attachment", "upload"],
         )
         for args in cases:
@@ -1083,6 +1083,49 @@ class CommentEditTests(TempMarkdown, unittest.TestCase):
         code, _, err, _ = self.edit("--resolve", routes={"PUT /comment/55": (404, {}, missing)})
         self.assertEqual(code, 1)
         self.assertIn("Comment not found", err)
+
+
+class CommentDeleteTests(unittest.TestCase):
+    ROUTES = {
+        "GET /task/DEV-1234/comment": (200, {}, json.dumps(COMMENTS).encode()),
+        "GET /comment/90120269517292/reply": (200, {}, json.dumps(comment_page(9, 2)).encode()),
+        "DELETE /comment/": (200, {}, b"{}"),
+    }
+
+    def run_delete(self, *argv):
+        with FakeServer(self.ROUTES) as srv, snapshot_output_at_delete() as seen:
+            code, out, err = run_main(["comment", "delete", *argv], srv.base)
+        return code, out, err, seen, srv.requests
+
+    def test_task_comment_record_is_out_before_the_delete(self):
+        code, out, err, seen, requests = self.run_delete("90120269517295", "--task", "DEV-1234")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(seen["stdout"].startswith(
+            "deleting on DEV-1234:\n[comment 90120269517295] Test User"), seen["stdout"])
+        self.assertIn("  plain only\n", seen["stdout"])
+        self.assertTrue(out.endswith("deleted comment 90120269517295\n"))
+        self.assertEqual(requests[-1][:2], ("DELETE", "/comment/90120269517295"))
+
+    def test_reply_json_record_goes_to_stderr(self):
+        code, out, err, seen, _ = self.run_delete("8", "--parent", "90120269517292", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(seen["stdout"], "")
+        self.assertIn("deleting under comment 90120269517292:\n[comment 8] U", seen["stderr"])
+        self.assertEqual(json.loads(out), {"deleted": comment_page(9, 2)["comments"][1],
+                                           "response": {}})
+
+    def test_not_found_is_a_usage_error_without_delete(self):
+        code, _, err, _, requests = self.run_delete("8", "--task", "DEV-1234")
+        self.assertEqual(code, 2)
+        self.assertIn("comment 8 not found on DEV-1234", err)
+        self.assertIn("pass --parent", err)
+        self.assertFalse(any(r[0] == "DELETE" for r in requests))
+
+    def test_needs_exactly_one_location(self):
+        for argv in (["8"], ["8", "--task", "DEV-1", "--parent", "9"]):
+            code, _, _, _, requests = self.run_delete(*argv)
+            self.assertEqual(code, 2, argv)
+            self.assertEqual(requests, [])
 
 
 class UploadTests(unittest.TestCase):

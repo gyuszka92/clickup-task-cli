@@ -170,12 +170,12 @@ def print_json(data):
     print(json.dumps(data, indent=2, ensure_ascii=False))
 
 
-def print_delete_record(task_id, checklist, as_json):
+def print_delete_record(header, lines, as_json):
     # Flushed before the DELETE so a killed process still leaves the record; stderr under --json
     # keeps stdout a single JSON document.
     out = sys.stderr if as_json else sys.stdout
-    print(f"deleting from {task_id}:", file=out)
-    for line in format_checklist(checklist):
+    print(header, file=out)
+    for line in lines:
         print(line, file=out)
     out.flush()
 
@@ -1038,7 +1038,7 @@ def cmd_checklist_delete(args):
     token = load_token()
     task = get_task(args.task_id, args.workspace, token)
     checklist = find_checklist(task, args.checklist_id)
-    print_delete_record(args.task_id, checklist, args.json)
+    print_delete_record(f"deleting from {args.task_id}:", format_checklist(checklist), args.json)
     response = api_request("DELETE", f"/checklist/{path_part(args.checklist_id)}", token)
     if args.json:
         print_json({"deleted": checklist, "response": response})
@@ -1117,7 +1117,7 @@ def cmd_item_delete(args):
     checklist, item = find_item(task, args.item_id)
     subtree = item_subtree(checklist, item)
     n_extra = max(0, len(subtree.get("items") or []) - 1)
-    print_delete_record(args.task_id, subtree, args.json)
+    print_delete_record(f"deleting from {args.task_id}:", format_checklist(subtree), args.json)
     path =f"/checklist/{path_part(checklist.get('id'))}/checklist_item/{path_part(args.item_id)}"
     response = api_request("DELETE", path, token)
     if args.json:
@@ -1266,6 +1266,34 @@ def cmd_comment_edit(args):
     print(f"edited comment {args.comment_id}: " + ", ".join(changes))
 
 
+def find_comment(args, token):
+    """The comment to delete, from the task's comments (--task) or a comment's replies (--parent)."""
+    if args.task:
+        comments, _ = fetch_task_comments(args.task, args.workspace, token, all_pages=True)
+        where = f"on {args.task}"
+        hint = ("hint: a reply is not listed with the task's comments; pass --parent with the"
+                " id of the comment it replies to")
+    else:
+        comments = fetch_replies(args.parent, token)
+        where = f"under comment {args.parent}"
+        hint = "hint: see clickup comment thread " + args.parent
+    for comment in comments:
+        if str(comment.get("id")) == args.comment_id:
+            return comment, where
+    raise CliError(f"error: comment {args.comment_id} not found {where}\n{hint}", EXIT_USAGE)
+
+
+def cmd_comment_delete(args):
+    token = load_token()
+    comment, where = find_comment(args, token)
+    print_delete_record(f"deleting {where}:", format_comment(comment), args.json)
+    response = api_request("DELETE", f"/comment/{path_part(args.comment_id)}", token)
+    if args.json:
+        print_json({"deleted": comment, "response": response})
+        return
+    print(f"deleted comment {args.comment_id}")
+
+
 # ---------- argument parsing ----------
 
 ROOT_EPILOG = f"""\
@@ -1318,8 +1346,9 @@ examples:
 HelpFormatter = argparse.RawDescriptionHelpFormatter
 
 COMMENT_DESCRIPTION = """\
-Read a task's comments and the replies under a comment; post a comment or a
-reply. Comment ids are the numbers shown as [comment N] by `comment list`.
+Read a task's comments and the replies under a comment; post, edit, resolve,
+assign or delete a comment or reply. Comment ids are the numbers shown as
+[comment N] by `comment list` and `comment thread`.
 
 comment text:
   A comment is written as a UTF-8 markdown file and posted as ClickUp rich
@@ -1344,7 +1373,9 @@ examples:
   clickup comment list DEV-1234
   clickup comment thread 90120269517292
   clickup comment create DEV-1234 --file note.md --dry-run
-  clickup comment create --reply-to 90120269517292 --file reply.md"""
+  clickup comment create --reply-to 90120269517292 --file reply.md
+  clickup comment edit 90120269517292 --resolve
+  clickup comment delete 90120269517292 --task DEV-1234"""
 
 
 def comment_id_arg(value):
@@ -1646,7 +1677,7 @@ def build_parser():
     i_delete.set_defaults(func=cmd_item_delete)
 
     comment = groups.add_parser(
-        "comment", help="read or post task comments and replies",
+        "comment", help="read, post, edit or delete task comments and replies",
         description=COMMENT_DESCRIPTION, epilog=COMMENT_EPILOG, formatter_class=HelpFormatter)
     cm_cmds = comment.add_subparsers(dest="command", metavar="SUBCOMMAND", required=True)
 
@@ -1720,6 +1751,27 @@ def build_parser():
     cm_edit.add_argument("--unassign", action="store_true", help="clear the comment's assignee")
     add_common(cm_edit)
     cm_edit.set_defaults(func=cmd_comment_edit)
+
+    cm_delete = cm_cmds.add_parser(
+        "delete", help="delete a comment or reply (prints what it deletes, then asks ClickUp)",
+        description="Delete a comment or a reply. ClickUp cannot read a single comment, so pass"
+                    " where it lives: --task TASK_ID for a comment, --parent COMMENT_ID for a"
+                    " reply. The command finds it there and prints it before sending the DELETE;"
+                    " an id not found there is refused (exit 2, no DELETE)."
+                    "\n--json prints `{\"deleted\": <comment object>, \"response\": <raw body>}`;"
+                    " the record still goes to stderr before the DELETE.",
+        epilog="examples:\n"
+               "  clickup comment delete 90120269517292 --task DEV-1234\n"
+               "  clickup comment delete 90120269517296 --parent 90120269517292",
+        formatter_class=HelpFormatter)
+    add_comment_id(cm_delete)
+    where = cm_delete.add_mutually_exclusive_group(required=True)
+    where.add_argument("--task", metavar="TASK_ID", default=None,
+                       help="the task the comment is on (custom or internal id)")
+    where.add_argument("--parent", metavar="COMMENT_ID", type=comment_id_arg, default=None,
+                       help="the comment a reply is under")
+    add_common(cm_delete)
+    cm_delete.set_defaults(func=cmd_comment_delete)
 
     attachment = groups.add_parser(
         "attachment", help="upload a file to a task",
