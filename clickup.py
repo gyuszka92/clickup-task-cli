@@ -496,6 +496,81 @@ def blocks_to_text(segments, names=()):
     return text + current
 
 
+# ---------- users ----------
+
+USER_HINT = "hint: use @[me] or a numeric ClickUp user id"
+
+
+def _describe_member(user):
+    email = f" <{user['email']}>" if user.get("email") else ""
+    return f"{user.get('username') or '?'}{email} (id {user.get('id')})"
+
+
+def user_resolver(workspace):
+    """Return `resolve(value) -> int` for `me`, a numeric id, or a member's email or username.
+
+    The token is loaded, and GET /user and GET /team are called, only when a value needs them,
+    and each at most once.
+    """
+    cache = {}
+
+    def token():
+        if "token" not in cache:
+            cache["token"] = load_token()
+        return cache["token"]
+
+    def members(value):
+        if "members" not in cache:
+            try:
+                teams = (api_request("GET", "/team", token()) or {}).get("teams") or []
+            except ApiError as exc:
+                raise CliError(f"error: cannot look up user '{value}': the workspace member list"
+                               f" was refused ({str(exc)[len('error: '):]})\n{USER_HINT}",
+                               EXIT_USAGE)
+            team = next((t for t in teams if str(t.get("id")) == str(workspace)), {})
+            cache["members"] = [m["user"] for m in team.get("members") or []
+                                if isinstance(m, dict) and isinstance(m.get("user"), dict)]
+        if not cache["members"]:
+            raise CliError(f"error: cannot look up user '{value}': this token sees no members of"
+                           f" workspace {workspace} (a guest's token cannot list them)\n{USER_HINT}",
+                           EXIT_USAGE)
+        return cache["members"]
+
+    def resolve(value):
+        value = value.strip()
+        if value.lower() == "me":
+            if "me" not in cache:
+                cache["me"] = int(api_request("GET", "/user", token())["user"]["id"])
+            return cache["me"]
+        if value.isdigit():
+            return int(value)
+        users = members(value)
+        wanted = value.casefold()
+        found = ([u for u in users if (u.get("email") or "").casefold() == wanted]
+                 or [u for u in users if u.get("username") == value]
+                 or [u for u in users if (u.get("username") or "").casefold() == wanted])
+        if len(found) == 1:
+            return int(found[0]["id"])
+        if found:
+            lines = [f"error: '{value}' matches {len(found)} members of workspace {workspace};"
+                     " use the numeric id"]
+            lines += [f"hint: {_describe_member(u)}" for u in found[:5]]
+            raise CliError("\n".join(lines), EXIT_USAGE)
+        by_key = {}
+        for u in users:
+            for key in (u.get("username"), u.get("email")):
+                if key:
+                    by_key.setdefault(key.casefold(), u)
+        close = difflib.get_close_matches(wanted, list(by_key), n=5, cutoff=0.5)
+        near = list({id(by_key[k]): by_key[k] for k in close}.values())
+        lines = [f"error: no member of workspace {workspace} matches '{value}'"]
+        lines += [f"hint: did you mean {_describe_member(u)}" for u in near]
+        lines.append(USER_HINT.replace("hint: use", "hint: or use"))
+        raise CliError("\n".join(lines), EXIT_USAGE)
+
+    return resolve
+
+
 # ---------- attachments ----------
 
 _UNSAFE_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')

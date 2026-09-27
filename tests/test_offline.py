@@ -796,6 +796,76 @@ class ConverterTests(unittest.TestCase):
         self.assertEqual(clickup.bare_tag_names(comment), [])
 
 
+TEAMS = {"teams": [
+    {"id": "999", "members": [{"user": {"id": 1, "username": "Other", "email": "o@x.io"}}]},
+    {"id": "1234567", "members": [
+        {"user": {"id": 11, "username": "Ann Smith", "email": "ann@x.io"}},
+        {"user": {"id": 12, "username": "ann smith", "email": "ann2@x.io"}},
+        {"user": {"id": 13, "username": "Bob", "email": "Bob.Jones@x.io"}},
+    ]},
+]}
+
+
+class ResolverTests(unittest.TestCase):
+    def resolve(self, routes, *values):
+        results = []
+        with FakeServer(routes) as srv:
+            old = clickup.API_BASE
+            clickup.API_BASE = srv.base
+            try:
+                with unittest.mock.patch.dict(os.environ, {clickup.TOKEN_ENV: FAKE_TOKEN}):
+                    resolve = clickup.user_resolver("1234567")
+                    for value in values:
+                        try:
+                            results.append(resolve(value))
+                        except clickup.CliError as exc:
+                            results.append(exc)
+            finally:
+                clickup.API_BASE = old
+                clickup._token = None
+        return results, srv.requests
+
+    def test_numeric_ids_need_no_request_or_token(self):
+        with unittest.mock.patch.object(clickup, "load_token", no_users):
+            self.assertEqual(clickup.user_resolver("1")("42"), 42)
+
+    def test_me_is_looked_up_once(self):
+        routes = {"GET /user": (200, {}, json.dumps({"user": {"id": 77}}).encode())}
+        results, requests = self.resolve(routes, "me", "ME")
+        self.assertEqual(results, [77, 77])
+        self.assertEqual(len(requests), 1)
+
+    def test_email_username_and_team_read_once(self):
+        routes = {"GET /team": (200, {}, json.dumps(TEAMS).encode())}
+        results, requests = self.resolve(routes, "bob.jones@X.io", "Ann Smith", "bob")
+        self.assertEqual(results, [13, 11, 13])
+        self.assertEqual(len(requests), 1)
+
+    def test_ambiguous_and_unknown_are_usage_errors_with_candidates(self):
+        routes = {"GET /team": (200, {}, json.dumps(TEAMS).encode())}
+        (ambiguous, unknown), _ = self.resolve(routes, "ANN SMITH", "Bobb")
+        self.assertEqual(ambiguous.exit_code, 2)
+        self.assertIn("matches 2 members", str(ambiguous))
+        self.assertIn("hint: Ann Smith <ann@x.io> (id 11)", str(ambiguous))
+        self.assertEqual(unknown.exit_code, 2)
+        self.assertIn("no member of workspace 1234567 matches 'Bobb'", str(unknown))
+        self.assertIn("did you mean Bob <Bob.Jones@x.io> (id 13)", str(unknown))
+        self.assertNotIn("Other", str(unknown))
+
+    def test_guest_without_members_gets_a_clear_error(self):
+        teams = {"teams": [{"id": "1234567", "members": []}]}
+        (err,), _ = self.resolve({"GET /team": (200, {}, json.dumps(teams).encode())}, "Ann")
+        self.assertEqual(err.exit_code, 2)
+        self.assertIn("sees no members of workspace 1234567", str(err))
+        self.assertIn("@[me] or a numeric", str(err))
+
+    def test_refused_team_read_is_a_usage_error(self):
+        refused = json.dumps({"err": "Nope", "ECODE": "ACCESS_1"}).encode()
+        (err,), _ = self.resolve({"GET /team": (401, {}, refused)}, "Ann")
+        self.assertEqual(err.exit_code, 2)
+        self.assertIn("was refused (Nope [ACCESS_1, HTTP 401])", str(err))
+
+
 class UploadTests(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
