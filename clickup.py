@@ -283,6 +283,219 @@ def format_task(task, show_description=True, attachment_urls=False):
     return "\n".join(lines)
 
 
+# ---------- comment rich text ----------
+
+# ClickUp comments are a list of segments `{text, attributes}`; list and code-block formatting sits
+# on the "\n" segment that ends the line, mentions are `{"type": "tag", "user": {"id": N}}`.
+
+_LIST_LINE = [
+    (re.compile(r"[-*] \[ \] "), "unchecked"),
+    (re.compile(r"[-*] \[[xX]\] "), "checked"),
+    (re.compile(r"[-*] "), "bullet"),
+    (re.compile(r"\d+\. "), "ordered"),
+]
+_LIST_PREFIX = {"unchecked": "- [ ] ", "checked": "- [x] ", "bullet": "- "}
+_CODE_BLOCK = {"code-block": {"code-block": "plain"}}
+_LINK = re.compile(r"\[([^\]]+)\]\((\S+?)\)")
+
+
+def _flanked(line, start, end):
+    """True when a `*`/`_` pair opening at `start` and closing at `end` wraps a whole word run."""
+    inner = line[start + 1:end]
+    before = line[start - 1] if start else " "
+    after = line[end + 1] if end + 1 < len(line) else " "
+    return (inner and not inner[0].isspace() and not inner[-1].isspace()
+            and not before.isalnum() and not after.isalnum())
+
+
+def _inline(line, resolve):
+    segments, plain, i = [], "", 0
+
+    def emit(segment):
+        nonlocal plain
+        if plain:
+            segments.append({"text": plain})
+            plain = ""
+        segments.append(segment)
+
+    while i < len(line):
+        ch = line[i]
+        if ch == "`":
+            end = line.find("`", i + 1)
+            if end > i + 1:
+                emit({"text": line[i + 1:end], "attributes": {"code": True}})
+                i = end + 1
+                continue
+        elif line.startswith("**", i):
+            end = line.find("**", i + 2)
+            inner = line[i + 2:end]
+            if end > i + 2 and not inner[0].isspace() and not inner[-1].isspace():
+                emit({"text": inner, "attributes": {"bold": True}})
+                i = end + 2
+                continue
+        elif ch in "*_":
+            end = line.find(ch, i + 1)
+            if end > i + 1 and _flanked(line, i, end):
+                emit({"text": line[i + 1:end], "attributes": {"italic": True}})
+                i = end + 1
+                continue
+        elif line.startswith("@[", i):
+            end = line.find("]", i + 2)
+            if end > i + 2:
+                emit({"type": "tag", "user": {"id": resolve(line[i + 2:end].strip())}})
+                i = end + 1
+                continue
+        elif ch == "[" and not plain.endswith("!"):
+            m = _LINK.match(line, i)
+            if m:
+                emit({"text": m.group(1), "attributes": {"link": m.group(2)}})
+                i = m.end()
+                continue
+        plain += ch
+        i += 1
+    if plain:
+        segments.append({"text": plain})
+    return segments
+
+
+def _closing_fence(lines, start):
+    for j in range(start + 1, len(lines)):
+        if lines[j].startswith("```"):
+            return j
+    return None
+
+
+def markdown_to_blocks(text, resolve):
+    """Convert a markdown subset to ClickUp comment segments; anything else stays literal text.
+
+    `resolve(value) -> int` turns the inside of an `@[...]` mention into a ClickUp user id.
+    """
+    lines = text.replace("\r\n", "\n").split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    segments = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        end = _closing_fence(lines, i) if line.startswith("```") else None
+        if end is not None:
+            for code in lines[i + 1:end]:
+                if code:
+                    segments.append({"text": code})
+                segments.append({"text": "\n", "attributes": dict(_CODE_BLOCK)})
+            i = end + 1
+            continue
+        attributes = None
+        for pattern, kind in _LIST_LINE:
+            m = pattern.match(line)
+            if m:
+                line, attributes = line[m.end():], {"list": {"list": kind}}
+                break
+        segments.extend(_inline(line, resolve))
+        segments.append({"text": "\n", "attributes": attributes} if attributes else {"text": "\n"})
+        i += 1
+    merged = []
+    for seg in segments:
+        if (merged and set(seg) == {"text"} and set(merged[-1]) == {"text"}):
+            merged[-1] = {"text": merged[-1]["text"] + seg["text"]}
+        else:
+            merged.append(seg)
+    return merged
+
+
+def _tag_name(segment, fallback):
+    user = segment.get("user") or {}
+    if user.get("username"):
+        return "@" + user["username"]
+    if segment.get("text", "").startswith("@"):
+        return segment["text"]
+    if fallback:
+        return "@" + fallback
+    return f"@{user['id']}" if user.get("id") else "@(mention)"
+
+
+def bare_tag_names(comment):
+    """Names of mentions whose segment carries no user, read from the end of `comment_text`.
+
+    ClickUp stores a mention posted on create as a bare `{"type": "tag"}` and appends
+    "@<username>" per mention to `comment_text` after the plain text.
+    """
+    blocks = comment.get("comment") or []
+    bare = sum(1 for b in blocks if b.get("type") == "tag" and not b.get("user") and not b.get("text"))
+    plain = "".join(b.get("text", "") for b in blocks if b.get("type") != "tag")
+    text = comment.get("comment_text") or ""
+    if not bare or not text.startswith(plain):
+        return []
+    names = text[len(plain):].split("@")
+    if names[0] != "" or len(names) - 1 != bare:
+        return []
+    return names[1:]
+
+
+def _inline_markdown(segment, names):
+    if segment.get("type") == "tag":
+        bare = not segment.get("user") and not segment.get("text")
+        return _tag_name(segment, names.pop(0) if bare and names else None)
+    if segment.get("type") == "emoticon":
+        try:
+            return chr(int((segment.get("emoticon") or {}).get("code", ""), 16))
+        except (TypeError, ValueError):
+            return segment.get("text", "")
+    text = segment.get("text", "")
+    attrs = segment.get("attributes") or {}
+    if not text:
+        return ""
+    if attrs.get("code"):
+        text = f"`{text}`"
+    if attrs.get("italic"):
+        text = f"*{text}*"
+    if attrs.get("bold"):
+        text = f"**{text}**"
+    if attrs.get("link"):
+        text = f"[{text}]({attrs['link']})"
+    return text
+
+
+def blocks_to_text(segments, names=()):
+    """Render comment segments back to the markdown subset `markdown_to_blocks` reads."""
+    names = list(names)
+    lines, current = [], ""
+    for seg in segments or []:
+        attrs = seg.get("attributes") or {}
+        text = seg.get("text", "")
+        if seg.get("type") is not None or "\n" not in text:
+            current += _inline_markdown(seg, names)
+            continue
+        kind = None
+        if "code-block" in attrs:
+            kind = "code"
+        elif isinstance(attrs.get("list"), dict):
+            kind = attrs["list"].get("list")
+        pieces = text.split("\n")
+        for n, piece in enumerate(pieces[:-1]):
+            current += _inline_markdown(dict(seg, text=piece), names)
+            lines.append((kind if n == len(pieces) - 2 else None, current))
+            current = ""
+        current += _inline_markdown(dict(seg, text=pieces[-1]), names)
+    out, ordered, in_code = [], 0, False
+    for kind, content in lines:
+        if in_code and kind != "code":
+            out.append("```")
+            in_code = False
+        if kind == "code" and not in_code:
+            out.append("```")
+            in_code = True
+        ordered = ordered + 1 if kind == "ordered" else 0
+        if kind == "ordered":
+            out.append(f"{ordered}. {content}")
+        else:
+            out.append(_LIST_PREFIX.get(kind, "") + content)
+    if in_code:
+        out.append("```")
+    text = "".join(line + "\n" for line in out)
+    return text + current
+
+
 # ---------- attachments ----------
 
 _UNSAFE_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')

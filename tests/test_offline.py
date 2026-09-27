@@ -712,6 +712,90 @@ class LookupTests(unittest.TestCase):
                                      "      [ ] HU channel  [item it-3]"])
 
 
+def no_users(value):
+    raise AssertionError(f"unexpected mention lookup: {value}")
+
+
+def ids(value):
+    return {"me": 7}.get(value) or int(value)
+
+
+BULLET = {"list": {"list": "bullet"}}
+CODE_BLOCK = {"code-block": {"code-block": "plain"}}
+
+
+class ConverterTests(unittest.TestCase):
+    CASES = [
+        ("plain line\n", [{"text": "plain line\n"}]),
+        ("a **bold** b\n", [{"text": "a "}, {"text": "bold", "attributes": {"bold": True}},
+                            {"text": " b\n"}]),
+        ("*it* and _it_\n", [{"text": "it", "attributes": {"italic": True}}, {"text": " and "},
+                             {"text": "it", "attributes": {"italic": True}}, {"text": "\n"}]),
+        ("run `x **y**`\n", [{"text": "run "}, {"text": "x **y**", "attributes": {"code": True}},
+                             {"text": "\n"}]),
+        ("see [docs](https://e.x/a?b=1)\n",
+         [{"text": "see "}, {"text": "docs", "attributes": {"link": "https://e.x/a?b=1"}},
+          {"text": "\n"}]),
+        ("- one\n* two\n", [{"text": "one"}, {"text": "\n", "attributes": BULLET},
+                            {"text": "two"}, {"text": "\n", "attributes": BULLET}]),
+        ("1. one\n12. two\n", [{"text": "one"}, {"text": "\n", "attributes": {"list": {"list": "ordered"}}},
+                               {"text": "two"}, {"text": "\n", "attributes": {"list": {"list": "ordered"}}}]),
+        ("- [ ] open\n- [x] done\n",
+         [{"text": "open"}, {"text": "\n", "attributes": {"list": {"list": "unchecked"}}},
+          {"text": "done"}, {"text": "\n", "attributes": {"list": {"list": "checked"}}}]),
+        ("```python\nx = 1\n\n  y\n```\n",
+         [{"text": "x = 1"}, {"text": "\n", "attributes": CODE_BLOCK},
+          {"text": "\n", "attributes": CODE_BLOCK},
+          {"text": "  y"}, {"text": "\n", "attributes": CODE_BLOCK}]),
+        ("hi @[me] and @[42]\n", [{"text": "hi "}, {"type": "tag", "user": {"id": 7}},
+                                  {"text": " and "}, {"type": "tag", "user": {"id": 42}},
+                                  {"text": "\n"}]),
+        ("no final newline", [{"text": "no final newline\n"}]),
+        ("crlf\r\nline\r\n", [{"text": "crlf\nline\n"}]),
+    ]
+
+    LITERAL = ["# heading", "a*b", "2 * 3 * 4", "snake_case_name", "user@example.com",
+               "@word stays", "**unclosed", "`unclosed", "[no](link with space)",
+               "| a | b |", "![img](x.png)", "```", "  - nested", "@[] empty"]
+
+    def test_each_construct(self):
+        for text, expected in self.CASES:
+            with self.subTest(text=text):
+                self.assertEqual(clickup.markdown_to_blocks(text, ids), expected)
+
+    def test_unsupported_syntax_arrives_literally(self):
+        for text in self.LITERAL:
+            with self.subTest(text=text):
+                blocks = clickup.markdown_to_blocks(text + "\n", no_users)
+                self.assertEqual("".join(b.get("text", "") for b in blocks), text + "\n")
+
+    def test_round_trip(self):
+        text = ("Intro **bold**, *italic*, `code` and [a link](https://e.x).\n"
+                "\n"
+                "- bullet\n- [ ] open\n- [x] done\n"
+                "1. first\n2. second\n"
+                "```\nline one\n\n  indented\n```\n"
+                "after\n")
+        self.assertEqual(clickup.blocks_to_text(clickup.markdown_to_blocks(text, no_users)), text)
+
+    def test_render_tags_and_emoji(self):
+        blocks = [{"text": "hi "}, {"type": "tag", "user": {"id": 5, "username": "Ann"}},
+                  {"text": " "}, {"type": "tag", "user": {"id": 6}}, {"text": " "},
+                  {"type": "tag"}, {"text": " "},
+                  {"type": "emoticon", "text": "U0001F60A", "emoticon": {"code": "1f60a"}},
+                  {"type": "future-kind"}, {"text": "\n"}]
+        self.assertEqual(clickup.blocks_to_text(blocks), "hi @Ann @6 @(mention) \U0001F60A\n")
+
+    def test_bare_tag_names_come_from_comment_text(self):
+        comment = {"comment": [{"text": "hi "}, {"type": "tag"}, {"text": " end\n"}],
+                   "comment_text": "hi  end\n@Toth Gyula"}
+        self.assertEqual(clickup.bare_tag_names(comment), ["Toth Gyula"])
+        self.assertEqual(clickup.blocks_to_text(comment["comment"], ["Toth Gyula"]),
+                         "hi @Toth Gyula end\n")
+        comment["comment_text"] = "something else"
+        self.assertEqual(clickup.bare_tag_names(comment), [])
+
+
 class UploadTests(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
