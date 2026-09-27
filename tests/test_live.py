@@ -325,6 +325,146 @@ class LiveTaskTests(unittest.TestCase):
         finally:
             cli("checklist", "delete", self.task_id, cl_id)
 
+    # ---- comments ----
+
+    def md_file(self, text):
+        path = Path(tempfile.mkdtemp()) / "comment.md"
+        path.write_bytes(text.encode("utf-8"))
+        return str(path)
+
+    def post(self, text, *extra):
+        out = self.assert_ok(cli("comment", "create", self.task_id, "--file", self.md_file(text),
+                                 *extra))
+        m = re.search(r"· comment (\d+)$", out.strip())
+        self.assertTrue(m, out)
+        return m.group(1)
+
+    def raw_comments(self, task_id=None):
+        out = self.assert_ok(cli("comment", "list", task_id or self.task_id, "--all", "--json"))
+        return {str(c["id"]): c for c in json.loads(out)["comments"]}
+
+    def me(self):
+        return clickup.api_request("GET", "/user", self.token)["user"]
+
+    def header(self, comment_id):
+        out = self.assert_ok(cli("comment", "list", self.task_id, "--all"))
+        for line in out.splitlines():
+            if line.startswith(f"[comment {comment_id}] "):
+                return line
+        self.fail(f"comment {comment_id} not listed:\n{out}")
+
+    def test_16_formatted_comment_with_mention(self):
+        text = ("Live test: **bold**, *italic*, `inline code` and [a link](https://clickup.com/api).\n"
+                "Mention: @[me] őűăîș\n"
+                "- bullet one\n- bullet two\n"
+                "1. first\n2. second\n"
+                "- [ ] open box\n- [x] done box\n"
+                "```\ncode line 1\n  code line 2\n```\n"
+                "# not a heading, sent literally\n")
+        comment_id = self.post(text)
+        blocks = self.raw_comments()[comment_id]["comment"]
+        kinds = set()
+        for b in blocks:
+            attrs = b.get("attributes") or {}
+            kinds.update(k for k in ("bold", "italic", "code", "link", "code-block") if k in attrs)
+            if isinstance(attrs.get("list"), dict):
+                kinds.add(attrs["list"]["list"])
+            if b.get("type") == "tag":
+                kinds.add("tag")
+        self.assertEqual(kinds, {"bold", "italic", "code", "link", "code-block", "bullet",
+                                 "ordered", "unchecked", "checked", "tag"})
+        out = self.assert_ok(cli("comment", "list", self.task_id, "--all"))
+        for piece in ("**bold**", "*italic*", "`inline code`", "[a link](https://clickup.com/api)",
+                      f"@{self.me()['username']}", "  - bullet two", "  2. second",
+                      "  - [x] done box", "  ```\n  code line 1\n    code line 2\n  ```",
+                      "# not a heading, sent literally", "őűăîș"):
+            self.assertIn(piece, out)
+
+    def test_17_reply_and_thread(self):
+        parent = self.post("Parent comment for the reply thread.\n")
+        out = self.assert_ok(cli("comment", "create", "--reply-to", parent, "--file",
+                                 self.md_file("A threaded **reply**.\n")))
+        m = re.search(r"^replied to comment (\d+) · comment (\d+)$", out.strip())
+        self.assertTrue(m, out)
+        reply = m.group(2)
+        thread = self.assert_ok(cli("comment", "thread", parent))
+        self.assertTrue(thread.startswith(f"[comment {reply}] "), thread)
+        self.assertIn("A threaded **reply**.", thread)
+        self.assertIn("· 1 reply", self.header(parent))
+        self.assertNotIn(reply, self.raw_comments())
+
+    def test_18_edit_keeps_what_it_was_not_asked_to_change(self):
+        name = self.me()["username"]
+        comment_id = self.post("Comment to edit.\n", "--assign", "me")
+        self.assertIn(f"· assigned {name}", self.header(comment_id))
+        self.assert_ok(cli("comment", "edit", comment_id, "--resolve"))
+        header = self.header(comment_id)
+        self.assertIn("· resolved", header)
+        self.assertIn(f"· assigned {name}", header)
+        self.assert_ok(cli("comment", "edit", comment_id, "--file",
+                           self.md_file("Edited *text*, still resolved and assigned.\n")))
+        header = self.header(comment_id)
+        self.assertIn("· resolved", header)
+        self.assertIn(f"· assigned {name}", header)
+        self.assertEqual(self.raw_comments()[comment_id]["comment_text"].strip(),
+                         "Edited text, still resolved and assigned.")
+        self.assert_ok(cli("comment", "edit", comment_id, "--unresolve", "--unassign"))
+        header = self.header(comment_id)
+        self.assertNotIn("· resolved", header)
+        self.assertNotIn("· assigned", header)
+        self.assertIn("Edited *text*", self.assert_ok(cli("comment", "list", self.task_id)))
+        # Left resolved and assigned for the look in the ClickUp UI.
+        self.assert_ok(cli("comment", "edit", comment_id, "--resolve", "--assign", "me"))
+        header = self.header(comment_id)
+        self.assertIn("· resolved", header)
+        self.assertIn(f"· assigned {name}", header)
+
+    def test_19_delete_reply_then_comment(self):
+        parent = self.post("Comment to delete.\n")
+        out = self.assert_ok(cli("comment", "create", "--reply-to", parent, "--file",
+                                 self.md_file("Reply to delete.\n")))
+        reply = out.strip().rsplit(" ", 1)[-1]
+        wrong = cli("comment", "delete", reply, "--task", self.task_id)
+        self.assertEqual(wrong.returncode, 2, wrong.stderr)
+        out = self.assert_ok(cli("comment", "delete", reply, "--parent", parent))
+        self.assertIn("Reply to delete.", out)
+        self.assertEqual(self.assert_ok(cli("comment", "thread", parent)), "(no replies)\n")
+        out = self.assert_ok(cli("comment", "delete", parent, "--task", self.task_id))
+        self.assertTrue(out.startswith(f"deleting on {self.task_id}:\n[comment {parent}] "), out)
+        self.assertNotIn(parent, self.raw_comments())
+
+    def test_20_delete_comment_with_a_reply(self):
+        parent = self.post("Comment deleted while it has a reply.\n")
+        out = self.assert_ok(cli("comment", "create", "--reply-to", parent, "--file",
+                                 self.md_file("Orphaned reply?\n")))
+        reply = out.strip().rsplit(" ", 1)[-1]
+        self.assert_ok(cli("comment", "delete", parent, "--task", self.task_id))
+        after = cli("comment", "thread", parent)
+        print(f"\nthread of a deleted comment: exit {after.returncode}"
+              f" {(after.stdout + after.stderr).decode('utf-8', 'replace').strip()}",
+              file=sys.stderr)
+        self.assertNotIn(reply.encode(), after.stdout)
+        self.assertNotIn(reply, self.raw_comments())
+
+    def test_21_dry_run_sends_nothing(self):
+        comment_id = self.post("Comment for the dry runs.\n")
+        before = self.raw_comments()
+        out = self.assert_ok(cli("comment", "create", self.task_id, "--file",
+                                 self.md_file("Never posted.\n"), "--dry-run"))
+        self.assertEqual(json.loads(out)["comment"], [{"text": "Never posted.\n"}])
+        self.assert_ok(cli("comment", "edit", comment_id, "--resolve", "--dry-run"))
+        after = self.raw_comments()
+        self.assertEqual(set(after), set(before))
+        self.assertFalse(after[comment_id].get("resolved"))
+
+    def test_22_upload_attachment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cli-upload.png"
+            path.write_bytes(PNG)
+            out = self.assert_ok(cli("attachment", "upload", self.task_id, str(path)))
+        self.assertTrue(out.startswith("uploaded cli-upload.png · attachment "), out)
+        self.assertIn("cli-upload.png", self.assert_ok(cli("task", "get", self.task_id)))
+
     # ---- custom-id variants ----
 
     def test_15_custom_id_variants(self):
@@ -344,6 +484,15 @@ class LiveTaskTests(unittest.TestCase):
             self.assert_ok(cli("item", "delete", self.custom_id, i_id))
         finally:
             cli("checklist", "delete", self.custom_id, cl_id)
+        out = self.assert_ok(cli("comment", "create", self.custom_id, "--file",
+                                 self.md_file("Posted by custom id.\n")))
+        self.assertTrue(out.startswith(f"commented on {self.custom_id} · comment "), out)
+        self.assertIn("Posted by custom id.", self.assert_ok(cli("comment", "list", self.custom_id)))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "custom-id.txt"
+            path.write_bytes(b"uploaded by custom id\n")
+            out = self.assert_ok(cli("attachment", "upload", self.custom_id, str(path)))
+        self.assertTrue(out.startswith("uploaded custom-id.txt · attachment "), out)
 
 
 if __name__ == "__main__":
