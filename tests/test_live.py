@@ -200,55 +200,51 @@ class LiveTaskTests(unittest.TestCase):
 
     # ---- tags ----
 
-    @unittest.skipUnless(os.environ.get("CLICKUP_TEST_SPACE_TAGS"),
-                        "Space tag GET returns ACCESS_015 on this token")
-    def test_8_tags_list_contains_known_tag(self):
-        out = self.assert_ok(cli("tags", "list", self.task_id))
-        first = out.splitlines()[0]
-        self.assertTrue(first.startswith(f"Space {self._space_id()}:"), first)
-        self.assertIn(self.tag, out)
+    def tags_cli(self, *args):
+        """Run the CLI with a throwaway home, so the user's own saved tag list is never touched."""
+        if not hasattr(self, "_tags_env"):
+            home = tempfile.mkdtemp()
+            env = dict(os.environ, HOME=home, USERPROFILE=home)
+            env[clickup.TOKEN_ENV] = self.token
+            type(self)._tags_env = env
+        return cli(*args, env=self._tags_env)
 
-    @unittest.skipUnless(os.environ.get("CLICKUP_TEST_SPACE_TAGS"),
-                        "Space tag GET returns ACCESS_015 on this token")
+    def test_8_tags_set_and_list(self):
+        self.assert_ok(self.tags_cli("tags", "set", self.task_id, self.tag, "zz other tag"))
+        out = self.assert_ok(self.tags_cli("tags", "list", self.task_id))
+        self.assertTrue(out.startswith(f"Space {self._space_id()}: 2 saved tags"), out)
+        self.assertIn(self.tag, out.splitlines())
+
     def test_9_tags_remove_then_add_roundtrip(self):
-        self.assert_ok(cli("tags", "remove", self.task_id, self.tag))
+        self.assert_ok(self.tags_cli("tags", "set", self.task_id, self.tag))
+        self.assert_ok(self.tags_cli("tags", "remove", self.task_id, self.tag))
         get = self.assert_ok(cli("task", "get", self.task_id))
         self.assertNotIn(self.tag, get.splitlines()[4])
-        self.assert_ok(cli("tags", "add", self.task_id, self.tag))
+        self.assert_ok(self.tags_cli("tags", "add", self.task_id, self.tag.upper()))
         get = self.assert_ok(cli("task", "get", self.task_id))
         self.assertIn(self.tag, get.splitlines()[4])
 
-    @unittest.skipUnless(os.environ.get("CLICKUP_TEST_SPACE_TAGS"),
-                        "Space tag GET returns ACCESS_015 on this token")
-    def test_10_unknown_tag_is_refused(self):
-        # An unknown, unmade-up name passed without --new — must be refused, no POST.
-        result = cli("tags", "add", self.task_id, "zz-this-tag-is-not-real-zz")
+    def test_10_tag_not_in_saved_list_is_refused(self):
+        self.assert_ok(self.tags_cli("tags", "set", self.task_id, self.tag))
+        result = self.tags_cli("tags", "add", self.task_id, "zz-this-tag-is-not-real-zz")
         self.assertEqual(result.returncode, 2)
-        self.assertIn(b"no tag named", result.stderr)
+        self.assertIn(b"saved list is stale", result.stderr)
         get = self.assert_ok(cli("task", "get", self.task_id))
         self.assertNotIn("zz-this-tag-is-not-real-zz", get)
 
-    def test_11_tags_add_new_unknown_name(self):
-        # A1: `tags add <task> <unknown> --new` may create a new Space tag or
-        # the API may reject it. Observed behaviour on this token: ClickUp
-        # returns ACCESS_081 ("You do not have permission to do this action")
-        # because a task tag add checks the Space's tag catalogue on the
-        # server side. We record that; A7 (DELETE /space/{id}/tag/{name}) is
-        # not documented-confirmed, so any leftover Space tag is left for
-        # manual cleanup.
-        name = f"zz-clickup-cli-test-{int(time.time())}"
-        result = cli("tags", "add", self.task_id, name, "--new", "--json")
-        if result.returncode == 0:
-            # A1 alternative branch: ClickUp accepted the new tag.
-            get = self.assert_ok(cli("task", "get", self.task_id))
-            self.assertIn(name, get.splitlines()[4])
-            self.skipTest("ClickUp accepted the new tag — A7 cleanup not yet"
-                          " wired (doc-confirm DELETE /space/{id}/tag/{name} first)")
-        # A1 observed: the API rejects unknown tag names on this token.
-        self.assertEqual(result.returncode, 1)
+    def test_11_stale_saved_tag_is_reported(self):
+        # A token with Space access might create the tag instead of refusing it,
+        # and no test may create a Space tag.
+        if self._space_tags_readable():
+            self.skipTest("this token can read Space tags, so ClickUp might create the tag")
+        name = f"zz-clickup-cli-stale-{int(time.time())}"
+        self.assert_ok(self.tags_cli("tags", "set", self.task_id, self.tag, name))
+        result = self.tags_cli("tags", "add", self.task_id, name)
         err = result.stderr.decode("utf-8", "replace")
-        self.assertTrue("ACCESS_081" in err or "Team not authorized" in err,
-                        f"unexpected error: {err!r}")
+        self.assertEqual(result.returncode, 1, err)
+        self.assertIn("ACCESS_081", err)
+        self.assertIn("saved list is stale", err)
+        self.assertNotIn(name, self._task_tag_names())
 
     # ---- checklist + items ----
 
@@ -306,9 +302,7 @@ class LiveTaskTests(unittest.TestCase):
             self.assert_ok(cli("checklist", "delete", self.task_id, cl_id))
 
     def test_14_deleting_parent_with_a_child(self):
-        # A6: does ClickUp cascade-delete sub-items of a deleted parent, or do
-        # they stay as orphans? The CLI deletes only the parent; the task read
-        # afterwards tells us which behaviour the API has.
+        # `item delete` reports sub-items as deleted: ClickUp deletes them with their parent.
         stamp = int(time.time())
         out = self.assert_ok(cli("checklist", "create", self.task_id, f"a6 cl {stamp}"))
         cl_id = self._extract_id(out, "checklist")
@@ -319,16 +313,11 @@ class LiveTaskTests(unittest.TestCase):
             c = self._extract_id(out, "item")
             self.assert_ok(cli("item", "edit", cl_id, c, "--parent", p))
             out = self.assert_ok(cli("item", "delete", self.task_id, p))
-            self.assertIn(f"deleted item {p}", out)
+            self.assertIn(f"[item {c}]", out)
+            self.assertIn(f"deleted item {p} and 1 sub-item(s)", out)
             get = self.assert_ok(cli("task", "get", self.task_id))
-            child_orphaned = f"[item {c}]" in get
-            self.assertFalse(child_orphaned,
-                             f"A6: child {c} still on the task after the parent was"
-                             f" deleted — ClickUp does not cascade. Adjust"
-                             f" `item delete` to walk the subtree.")
+            self.assertNotIn(f"[item {c}]", get, "the child survived its parent's delete")
         finally:
-            # If A6 leaves an orphan, the checklist delete must clear it; test
-            # the cleanup path either way.
             cli("checklist", "delete", self.task_id, cl_id)
 
     # ---- custom-id variants ----
@@ -337,39 +326,19 @@ class LiveTaskTests(unittest.TestCase):
         if not self.custom_id:
             self.skipTest("the list's Space has no custom task ids")
         stamp = int(time.time())
-        # tags add by custom id — use --new so the CLI does not depend on a
-        # Space GET (some tokens can read tasks but not /space/{id}/tag).
-        # If the API still rejects the add (ACCESS_081 on a Space without
-        # creation rights), we skip just this part and still verify the
-        # checklist + item custom-id paths.
-        name = f"ci {stamp}"
-        tags_ok = True
+        self.assert_ok(self.tags_cli("tags", "set", self.custom_id, self.tag))
+        self.assert_ok(self.tags_cli("tags", "remove", self.custom_id, self.tag))
+        self.assert_ok(self.tags_cli("tags", "add", self.custom_id, self.tag))
+        get = self.assert_ok(cli("task", "get", self.custom_id))
+        self.assertIn(self.tag, get.splitlines()[4])
+        out = self.assert_ok(cli("checklist", "create", self.custom_id, f"ci cl {stamp}"))
+        cl_id = self._extract_id(out, "checklist")
         try:
-            result = cli("tags", "add", self.custom_id, name, "--new")
-            if result.returncode != 0:
-                tags_ok = False
-                # Don't fail the test — record the access error and proceed.
-                print(f"\nskip tags add by custom id: {result.stderr.decode('utf-8', 'replace').rstrip()}",
-                      file=sys.stderr)
-            else:
-                get = self.assert_ok(cli("task", "get", self.custom_id))
-                self.assertIn(name, get.splitlines()[4])
-            # checklist create by custom id
-            out = self.assert_ok(cli("checklist", "create", self.custom_id, f"ci cl {stamp}"))
-            cl_id = self._extract_id(out, "checklist")
-            try:
-                # item create + item delete by custom id
-                out = self.assert_ok(cli("item", "create", cl_id, f"ci i {stamp}"))
-                i_id = self._extract_id(out, "item")
-                self.assert_ok(cli("item", "delete", self.custom_id, i_id))
-            finally:
-                cli("checklist", "delete", self.custom_id, cl_id)
+            out = self.assert_ok(cli("item", "create", cl_id, f"ci i {stamp}"))
+            i_id = self._extract_id(out, "item")
+            self.assert_ok(cli("item", "delete", self.custom_id, i_id))
         finally:
-            if tags_ok:
-                try:
-                    self.assert_ok(cli("tags", "remove", self.custom_id, name))
-                except Exception:
-                    pass
+            cli("checklist", "delete", self.custom_id, cl_id)
 
 
 if __name__ == "__main__":

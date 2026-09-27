@@ -8,6 +8,7 @@ import os
 import re
 import socket
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -32,6 +33,10 @@ _token = None
 
 def token_file_path():
     return Path.home() / ".config" / "clickup-cli" / "token"
+
+
+def tags_file_path():
+    return Path.home() / ".config" / "clickup-cli" / "tags.json"
 
 
 class CliError(Exception):
@@ -446,27 +451,40 @@ def cmd_task_update(args):
 
 # ---------- tags commands ----------
 
-def cmd_tags_list(args):
-    if (args.task_id and args.space) or (not args.task_id and not args.space):
-        raise CliError(
-            "error: 'clickup tags list' takes exactly one of TASK_ID or --space ID",
-            EXIT_USAGE)
-    token = load_token()
-    space_id = args.space
-    if args.task_id:
-        task = get_task(args.task_id, args.workspace, token)
-        space_id = (task.get("space") or {}).get("id")
-        if not space_id:
-            raise CliError("error: task has no Space id; can't resolve tags", EXIT_API)
-    resp = api_request("GET", f"/space/{path_part(space_id)}/tag", token) or {}
-    if args.json:
-        print_json(resp)
-        return
-    tags = resp.get("tags") or []
-    names = sorted([(t.get("name") or "") for t in tags], key=str.casefold)
-    print(f"Space {space_id}: {len(names)} tags")
-    for n in names:
-        print(n)
+# The Space's tag list is saved locally by the user (`tags set`) instead of read from
+# GET /space/{id}/tag, because a guest's token gets ACCESS_015 on every Space endpoint.
+
+def set_hint(target):
+    return (f"set it again with the current tags: clickup tags set {target} NAME [NAME ...]"
+            f"  (or --file PATH, one name per line)")
+
+
+def load_saved_tags():
+    path = tags_file_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise CliError(f"error: cannot read the saved tags file {path}: {exc}"
+                       f"\nhint: fix or delete it, then {set_hint('TASK_ID')}", EXIT_USAGE)
+    spaces = data.get("spaces") if isinstance(data, dict) else None
+    return spaces if isinstance(spaces, dict) else {}
+
+
+def saved_tags_for(space_id, target):
+    entry = load_saved_tags().get(str(space_id))
+    if not isinstance(entry, dict) or not entry.get("tags"):
+        raise CliError(f"error: no saved tag list for Space {space_id}"
+                       f"\nhint: {set_hint(target)}", EXIT_USAGE)
+    return entry
+
+
+def task_space_id(task):
+    space_id = (task.get("space") or {}).get("id")
+    if not space_id:
+        raise CliError("error: the task has no Space id; can't resolve its tags", EXIT_API)
+    return str(space_id)
 
 
 def _stripped_names(raw):
@@ -477,42 +495,93 @@ def _stripped_names(raw):
     return out
 
 
+def cmd_tags_set(args):
+    names = list(args.names)
+    if args.file:
+        try:
+            raw = sys.stdin.buffer.read() if args.file == "-" else Path(args.file).read_bytes()
+            names += raw.decode("utf-8-sig").splitlines()
+        except OSError as exc:
+            raise CliError(f"error: cannot read {args.file}: {exc.strerror}", EXIT_USAGE)
+        except UnicodeDecodeError:
+            raise CliError(f"error: {args.file} is not valid UTF-8", EXIT_USAGE)
+    unique = {}
+    for name in _stripped_names(names):
+        unique.setdefault(name.casefold(), name)
+    token = load_token()
+    space_id = task_space_id(get_task(args.task_id, args.workspace, token))
+    spaces = load_saved_tags()
+    entry = {"tags": sorted(unique.values(), key=str.casefold),
+             "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    spaces[space_id] = entry
+    path = tags_file_path()
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps({"spaces": spaces}, indent=2, ensure_ascii=False) + "\n",
+                       encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        raise CliError(f"error: cannot write {path}: {exc.strerror}", EXIT_USAGE)
+    if args.json:
+        print_json(dict(entry, space_id=space_id))
+        return
+    print(f"saved {len(entry['tags'])} tags for Space {space_id} in {path}")
+
+
+def cmd_tags_list(args):
+    if (args.task_id and args.space) or (not args.task_id and not args.space):
+        raise CliError(
+            "error: 'clickup tags list' takes exactly one of TASK_ID or --space ID",
+            EXIT_USAGE)
+    space_id = args.space
+    if args.task_id:
+        space_id = task_space_id(get_task(args.task_id, args.workspace, load_token()))
+    entry = saved_tags_for(space_id, args.task_id or "TASK_ID")
+    if args.json:
+        print_json(dict(entry, space_id=str(space_id)))
+        return
+    print(f"Space {space_id}: {len(entry['tags'])} saved tags (saved {entry.get('saved_at', '?')})")
+    for name in entry["tags"]:
+        print(name)
+
+
 def cmd_tags_add(args):
+    cleaned = _stripped_names(args.names)
     token = load_token()
     task = get_task(args.task_id, args.workspace, token)
-    space_id = (task.get("space") or {}).get("id")
-    if not space_id:
-        raise CliError("error: task has no Space id; can't resolve tags", EXIT_API)
-    cleaned = _stripped_names(args.names)
-    space_lookup = {}
-    if not args.new:
-        resp = api_request("GET", f"/space/{path_part(space_id)}/tag", token) or {}
-        for tag in resp.get("tags") or []:
-            n = tag.get("name")
-            if n:
-                space_lookup[n.casefold()] = n
-        missing = [n for n in cleaned if n.casefold() not in space_lookup]
-        if missing:
-            err = [f"error: no tag named '{n}' in Space {space_id}" for n in missing]
-            close = difflib.get_close_matches(missing[0], list(space_lookup.values()),
-                                              n=3, cutoff=0.5)
-            parts = []
-            if close:
-                parts.append(f"closest: {', '.join(close)}")
-            parts.append(f"list all: clickup tags list {args.task_id}")
-            parts.append("add it anyway: --new")
-            err.append("hint: " + " · ".join(parts))
-            raise CliError("\n".join(err), EXIT_USAGE)
+    space_id = task_space_id(task)
+    saved = {n.casefold(): n for n in saved_tags_for(space_id, args.task_id)["tags"]}
+    missing = [n for n in cleaned if n.casefold() not in saved]
+    if missing:
+        err = [f"error: no tag named '{n}' in the saved tag list for Space {space_id}"
+               for n in missing]
+        close = difflib.get_close_matches(missing[0], list(saved.values()), n=3, cutoff=0.5)
+        if close:
+            err.append(f"hint: closest: {', '.join(close)}"
+                       f" · list all: clickup tags list {args.task_id}")
+        err.append(f"hint: if the tag exists in ClickUp, the saved list is stale;"
+                   f" {set_hint(args.task_id)}")
+        raise CliError("\n".join(err), EXIT_USAGE)
     responses = []
     try:
         for name in cleaned:
-            canonical = space_lookup.get(name.casefold(), name)
+            canonical = saved[name.casefold()]
             path = f"/task/{path_part(args.task_id)}/tag/{path_part(canonical)}"
-            resp = api_request("POST", path, token,
-                               query=task_query(args.task_id, args.workspace))
+            try:
+                resp = api_request("POST", path, token,
+                                   query=task_query(args.task_id, args.workspace))
+            except ApiError as exc:
+                # ClickUp answers ACCESS_081 when a guest adds a tag the Space doesn't have.
+                if exc.ecode != "ACCESS_081":
+                    raise
+                raise CliError(
+                    f"{exc}\nhint: '{canonical}' is in the saved tag list but ClickUp refused"
+                    f" it; it was probably renamed or deleted in the Space, so the saved list"
+                    f" is stale; {set_hint(args.task_id)}", EXIT_API)
             responses.append(resp)
             if not args.json:
-                print(f"added tag '{name}' to {args.task_id}")
+                print(f"added tag '{canonical}' to {args.task_id}")
     except CliError:
         if args.json and responses:
             print_json(responses)
@@ -713,6 +782,11 @@ task ids:
   (the id in https://app.clickup.com/t/869abc123), is sent as ClickUp's
   internal id.
 
+tags:
+  `tags add` only adds tags from the Space's saved tag list, which you type in
+  once with `clickup tags set TASK_ID NAME...` (guest tokens cannot read a
+  Space's tags). When the list is stale, the error says how to set it again.
+
 checklists:
   Checklist and checklist-item ids are UUIDs. They only come from `clickup
   task get` (in the checklist and item lines). To delete a checklist or an
@@ -808,50 +882,65 @@ def build_parser():
     add_common(update)
     update.set_defaults(func=cmd_task_update)
 
-    tags = groups.add_parser("tags", help="list, add or remove tags on a task",
-                             description="List the tags defined in a Space; add or remove them on a"
-                                         " task. Names are matched case-insensitively against the"
-                                         " Space's names; an unknown name is refused unless --new is"
-                                         " passed.",
+    tags = groups.add_parser("tags", help="add or remove tags on a task; keep the saved tag list",
+                             description="Add or remove tags on a task. Tags can only be added"
+                                         " from the Space's saved tag list (a local file written"
+                                         " by `tags set`), matched case-insensitively; the CLI"
+                                         " never creates Space tags. When the saved list is"
+                                         " stale, the error says so and how to set it again.",
                              epilog="examples:\n"
+                                    "  clickup tags set DEV-1234 --file tags.txt\n"
                                     "  clickup tags list DEV-1234\n"
                                     "  clickup tags add DEV-1234 'app release' 'to discuss'\n"
                                     "  clickup tags remove DEV-1234 'to discuss'",
                              formatter_class=HelpFormatter)
     tags_cmds = tags.add_subparsers(dest="command", metavar="SUBCOMMAND", required=True)
 
+    tags_set = tags_cmds.add_parser(
+        "set", help="save the full tag list of a task's Space (replaces the saved one)",
+        description="Save the complete list of tags that exist in the task's Space, typed in by"
+                    " hand (the list is not read from ClickUp, since guest tokens cannot read"
+                    " Space tags). It replaces any list saved earlier for that Space. Stored in"
+                    " ~/.config/clickup-cli/tags.json, keyed by Space id.",
+        epilog="examples:\n"
+               "  clickup tags set DEV-1234 'app release' 'to discuss' 'extra deploy steps'\n"
+               "  clickup tags set DEV-1234 --file tags.txt",
+        formatter_class=HelpFormatter)
+    add_task_id(tags_set)
+    tags_set.add_argument("names", nargs="*", metavar="NAME", help="tag names")
+    tags_set.add_argument("--file", metavar="PATH",
+                          help="UTF-8 file with one tag name per line; - reads stdin")
+    add_common(tags_set)
+    tags_set.set_defaults(func=cmd_tags_set)
+
     tags_list = tags_cmds.add_parser(
-        "list", help="list a Space's tags (by task id or --space)",
-        description="List the tags defined in a ClickUp Space. Pass either the task id (its Space"
-                    " is read from the task) or --space ID.",
+        "list", help="show the saved tag list of a task's Space (or of --space ID)",
+        description="Show the saved tag list (see `tags set`) of a task's Space. Pass either the"
+                    " task id (its Space is read from the task) or --space ID.",
         epilog="examples:\n"
                "  clickup tags list DEV-1234\n"
-               "  clickup tags list --space 90120000003",
+               "  clickup tags list --space 7654321",
         formatter_class=HelpFormatter)
     tags_list.add_argument("task_id", nargs="?", metavar="TASK_ID", default=None,
-                           help="task whose Space is read; pass --space instead to skip the task read")
+                           help="task whose Space is used; pass --space instead to skip the task read")
     tags_list.add_argument("--space", metavar="ID", default=None,
-                           help="Space id to list tags from")
+                           help="Space id whose saved list to show")
     add_common(tags_list)
     tags_list.set_defaults(func=cmd_tags_list)
 
     tags_add = tags_cmds.add_parser(
-        "add", help="add one or more tags to a task (must exist in the Space, unless --new)",
-        description="Add one or more tags to a task. Each NAME is looked up case-insensitively in"
-                    " the task's Space; an unknown name refuses the whole call (exit 2, no write)"
-                    " and the hint lists the closest matches and how to list all Space tags. Pass"
-                    " --new to create a new Space tag (the call is then sent as-is). Names already"
-                    " on the task are still sent — the API handles duplicates.",
+        "add", help="add one or more tags to a task (must be in the saved tag list)",
+        description="Add one or more tags to a task. Each NAME is matched case-insensitively"
+                    " against the saved tag list of the task's Space and sent in the saved"
+                    " spelling. A name not in the list refuses the whole call (exit 2, no write)."
+                    " If ClickUp refuses a name that is in the list, the tag no longer exists in"
+                    " the Space: the saved list is stale and must be set again (exit 1).",
         epilog="examples:\n"
-               "  clickup tags add DEV-1234 'app release' 'to discuss'\n"
-               "  clickup tags add DEV-1234 'new tag' --new",
+               "  clickup tags add DEV-1234 'app release' 'to discuss'",
         formatter_class=HelpFormatter)
     add_task_id(tags_add)
     tags_add.add_argument("names", nargs="+", metavar="NAME",
-                          help="one or more tag names; matched against the Space's names")
-    tags_add.add_argument("--new", action="store_true",
-                          help="skip the Space lookup and send names as-is"
-                               " (creates a new Space tag if it didn't exist)")
+                          help="one or more tag names from the saved tag list")
     add_common(tags_add)
     tags_add.set_defaults(func=cmd_tags_add)
 

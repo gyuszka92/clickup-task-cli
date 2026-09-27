@@ -178,7 +178,7 @@ class SubprocessTests(unittest.TestCase):
     def test_help_exits_zero(self):
         cases = (
             [], ["task"], ["task", "get"], ["task", "update"],
-            ["tags"], ["tags", "list"], ["tags", "add"], ["tags", "remove"],
+            ["tags"], ["tags", "set"], ["tags", "list"], ["tags", "add"], ["tags", "remove"],
             ["checklist"], ["checklist", "create"], ["checklist", "edit"], ["checklist", "delete"],
             ["item"], ["item", "create"], ["item", "edit"], ["item", "delete"],
         )
@@ -298,36 +298,74 @@ TASK_WITH_TAGS = {
 
 
 class TagsTests(unittest.TestCase):
+    def setUp(self):
+        self.tags_file = Path(tempfile.mkdtemp()) / "clickup-cli" / "tags.json"
+        patcher = unittest.mock.patch.object(clickup, "tags_file_path", lambda: self.tags_file)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def save(self, *names, space="90120000003"):
+        self.tags_file.parent.mkdir(parents=True, exist_ok=True)
+        self.tags_file.write_text(json.dumps({"spaces": {space: {
+            "tags": list(names), "saved_at": "2026-09-27 10:00:00"}}}), encoding="utf-8")
+
+    def test_set_saves_deduplicated_sorted_list_for_the_task_space(self):
+        task = json.dumps(TASK_WITH_TAGS).encode()
+        names_file = self.tags_file.parent.parent / "names.txt"
+        names_file.write_text("to discuss\n\n  extra deploy steps \n", encoding="utf-8")
+        with FakeServer({"/task/": (200, {}, task)}) as srv:
+            code, out, err = run_main(["tags", "set", "DEV-1234", "Approved", "app release",
+                                       "APP RELEASE", "--file", str(names_file)], srv.base)
+        self.assertEqual(code, 0, err)
+        self.assertIn("saved 4 tags for Space 90120000003", out)
+        saved = json.loads(self.tags_file.read_text(encoding="utf-8"))["spaces"]["90120000003"]
+        self.assertEqual(saved["tags"], ["app release", "Approved", "extra deploy steps", "to discuss"])
+        self.assertEqual([r[0] for r in srv.requests], ["GET"])
+
+    def test_set_replaces_only_that_space(self):
+        self.save("old tag")
+        other = json.loads(self.tags_file.read_text(encoding="utf-8"))
+        other["spaces"]["777"] = {"tags": ["kept"], "saved_at": "x"}
+        self.tags_file.write_text(json.dumps(other), encoding="utf-8")
+        with FakeServer({"/task/": (200, {}, json.dumps(TASK_WITH_TAGS).encode())}) as srv:
+            code, _, err = run_main(["tags", "set", "DEV-1234", "new tag"], srv.base)
+        self.assertEqual(code, 0, err)
+        spaces = json.loads(self.tags_file.read_text(encoding="utf-8"))["spaces"]
+        self.assertEqual(spaces["90120000003"]["tags"], ["new tag"])
+        self.assertEqual(spaces["777"]["tags"], ["kept"])
+
+    def test_set_without_names_is_a_usage_error(self):
+        with FakeServer({}) as srv:
+            code, _, err = run_main(["tags", "set", "DEV-1234"], srv.base)
+        self.assertEqual(code, 2)
+        self.assertEqual(srv.requests, [])
+
     def test_list_by_task_id(self):
-        body = json.dumps({
-            "tags": [{"name": "app release"}, {"name": "to discuss"}, {"name": "Approved"}],
-        }).encode()
-        routes = {
-            "/task/": (200, {}, json.dumps(TASK_WITH_TAGS).encode()),
-            "/space/": (200, {}, body),
-        }
-        with FakeServer(routes) as srv:
+        self.save("app release", "Approved", "to discuss")
+        with FakeServer({"/task/": (200, {}, json.dumps(TASK_WITH_TAGS).encode())}) as srv:
             code, out, err = run_main(["tags", "list", "DEV-1234"], srv.base)
         self.assertEqual(code, 0, err)
         lines = out.splitlines()
-        # Sorted with str.casefold key: "app release" < "Approved" < "to discuss"
-        # (lowercased: "app release" < "approved" < "to discuss").
-        self.assertEqual(lines[0], "Space 90120000003: 3 tags")
+        self.assertEqual(lines[0], "Space 90120000003: 3 saved tags (saved 2026-09-27 10:00:00)")
         self.assertEqual(lines[1:], ["app release", "Approved", "to discuss"])
+        self.assertFalse(any("/space/" in r[1] for r in srv.requests))
 
-    def test_list_by_space(self):
-        body = json.dumps({"tags": [{"name": "Approved"}, {"name": "zzz"}]}).encode()
-        with FakeServer({"/space/": (200, {}, body)}) as srv:
+    def test_list_by_space_needs_no_api_call(self):
+        self.save("Approved", "zzz")
+        with FakeServer({}) as srv:
             code, out, err = run_main(["tags", "list", "--space", "90120000003"], srv.base)
         self.assertEqual(code, 0, err)
-        self.assertTrue(out.startswith("Space 90120000003:"), out)
-        # No task id was sent.
-        self.assertFalse(srv.requests[0][1].startswith("/task/"))
+        self.assertTrue(out.startswith("Space 90120000003: 2 saved tags"), out)
+        self.assertEqual(srv.requests, [])
+
+    def test_list_without_saved_list_says_how_to_set_it(self):
+        with FakeServer({}) as srv:
+            code, out, err = run_main(["tags", "list", "--space", "90120000003"], srv.base)
+        self.assertEqual(code, 2)
+        self.assertIn("no saved tag list for Space 90120000003", err)
+        self.assertIn("clickup tags set", err)
 
     def test_list_requires_exactly_one_target(self):
-        with FakeServer({"/": (404, {}, b"")}) as srv:
-            base = srv.base
-        # Neither task_id nor --space: exit 2 with an error line; no API call.
         with FakeServer({}) as srv:
             code, out, err = run_main(["tags", "list"], srv.base)
             self.assertEqual(code, 2)
@@ -336,62 +374,61 @@ class TagsTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertIn("exactly one", err)
 
-    def test_add_uses_space_spelling_for_differently_cased_input(self):
-        space_tags = json.dumps({"tags": [
-            {"name": "app release"}, {"name": "to discuss"},
-        ]}).encode()
-        task = json.dumps(TASK_WITH_TAGS).encode()
-        responses = []
-        captured = []
+    def test_add_uses_saved_spelling_for_differently_cased_input(self):
+        self.save("app release", "to discuss")
         routes = {
-            "/task/DEV-1234": (200, {}, task),
-            "GET /space/90120000003/tag": (200, {}, space_tags),
+            "/task/DEV-1234": (200, {}, json.dumps(TASK_WITH_TAGS).encode()),
             "POST /task/DEV-1234/tag/app%20release": (200, {}, b""),
         }
         with FakeServer(routes) as srv:
             code, out, err = run_main(["tags", "add", "DEV-1234", "APP Release"], srv.base)
         self.assertEqual(code, 0, err)
-        # URL-encoded canonical form, with custom id query params.
-        method_path = [r[1] for r in srv.requests]
         post = [r for r in srv.requests if r[0] == "POST"]
         self.assertEqual(len(post), 1)
+        self.assertTrue(post[0][1].startswith("/task/DEV-1234/tag/app%20release?"), post[0][1])
         self.assertIn("custom_task_ids=true", post[0][1])
         self.assertIn("team_id=1234567", post[0][1])
-        # Compact output echoes the user's input, not the canonical form.
-        self.assertIn("added tag 'APP Release' to DEV-1234", out)
+        self.assertIn("added tag 'app release' to DEV-1234", out)
+        self.assertFalse(any("/space/" in r[1] for r in srv.requests))
 
-    def test_add_unknown_tag_refuses_with_hint_and_no_post(self):
-        space_tags = json.dumps({"tags": [
-            {"name": "app release"}, {"name": "extra deploy steps"},
-        ]}).encode()
-        task = json.dumps(TASK_WITH_TAGS).encode()
-        routes = {
-            "/task/DEV-1234": (200, {}, task),
-            "GET /space/90120000003/tag": (200, {}, space_tags),
-        }
-        with FakeServer(routes) as srv:
-            code, out, err = run_main(["tags", "add", "DEV-1234", "rlease"], srv.base)
-        self.assertEqual(code, 2, err)
-        self.assertIn("no tag named 'rlease' in Space 90120000003", err)
-        self.assertIn("closest: app release", err)
-        self.assertIn("list all: clickup tags list DEV-1234", err)
-        self.assertIn("add it anyway: --new", err)
-        # No POST recorded.
+    def test_add_without_saved_list_refuses_with_set_hint(self):
+        with FakeServer({"/task/": (200, {}, json.dumps(TASK_WITH_TAGS).encode())}) as srv:
+            code, _, err = run_main(["tags", "add", "DEV-1234", "app release"], srv.base)
+        self.assertEqual(code, 2)
+        self.assertIn("no saved tag list for Space 90120000003", err)
+        self.assertIn("clickup tags set DEV-1234", err)
         self.assertFalse(any(r[0] == "POST" for r in srv.requests))
 
-    def test_add_new_skips_space_lookup(self):
-        task = json.dumps(TASK_WITH_TAGS).encode()
+    def test_add_unknown_tag_refuses_with_stale_hint_and_no_post(self):
+        self.save("app release", "extra deploy steps")
+        with FakeServer({"/task/": (200, {}, json.dumps(TASK_WITH_TAGS).encode())}) as srv:
+            code, out, err = run_main(["tags", "add", "DEV-1234", "app release", "rlease"],
+                                      srv.base)
+        self.assertEqual(code, 2, err)
+        self.assertIn("no tag named 'rlease' in the saved tag list for Space 90120000003", err)
+        self.assertIn("closest: app release", err)
+        self.assertIn("saved list is stale", err)
+        self.assertIn("clickup tags set DEV-1234", err)
+        self.assertEqual(out, "")
+        self.assertFalse(any(r[0] == "POST" for r in srv.requests))
+
+    def test_add_refused_by_clickup_reports_stale_saved_list(self):
+        self.save("app release", "gone tag")
+        refused = json.dumps({"err": "You do not have permission to do this action",
+                              "ECODE": "ACCESS_081"}).encode()
         routes = {
-            "/task/DEV-1234": (200, {}, task),
-            "POST /task/DEV-1234/tag/brand-new": (200, {}, b""),
+            "/task/DEV-1234": (200, {}, json.dumps(TASK_WITH_TAGS).encode()),
+            "POST /task/DEV-1234/tag/app%20release": (200, {}, b""),
+            "POST /task/DEV-1234/tag/gone%20tag": (401, {}, refused),
         }
         with FakeServer(routes) as srv:
-            code, out, err = run_main(
-                ["tags", "add", "DEV-1234", "brand-new", "--new"], srv.base)
-        self.assertEqual(code, 0, err)
-        # No GET to the Space tag endpoint.
-        self.assertFalse(any(r[0] == "GET" and "/tag" in r[1] for r in srv.requests))
-        self.assertIn("added tag 'brand-new' to DEV-1234", out)
+            code, out, err = run_main(["tags", "add", "DEV-1234", "app release", "gone tag"],
+                                      srv.base)
+        self.assertEqual(code, 1, err)
+        self.assertIn("added tag 'app release' to DEV-1234", out)
+        self.assertIn("ACCESS_081", err)
+        self.assertIn("'gone tag' is in the saved tag list but ClickUp refused it", err)
+        self.assertIn("clickup tags set DEV-1234", err)
 
     def test_remove_unknown_tag_is_a_usage_error_with_no_delete(self):
         task = json.dumps(TASK_WITH_TAGS).encode()
@@ -405,15 +442,14 @@ class TagsTests(unittest.TestCase):
         self.assertFalse(any(r[0] == "DELETE" for r in srv.requests))
 
     def test_tag_name_with_slash_is_url_encoded(self):
+        self.save("qa/dev")
         task = json.dumps(TASK_WITH_TAGS).encode()
         routes = {
             "/task/DEV-1234": (200, {}, task),
             "POST /task/DEV-1234/tag/qa%2Fdev": (200, {}, b""),
         }
         with FakeServer(routes) as srv:
-            # Use --new so the Space lookup doesn't reject the test name first.
-            code, out, err = run_main(
-                ["tags", "add", "DEV-1234", "qa/dev", "--new"], srv.base)
+            code, out, err = run_main(["tags", "add", "DEV-1234", "qa/dev"], srv.base)
         self.assertEqual(code, 0, err)
         post = [r for r in srv.requests if r[0] == "POST"]
         self.assertEqual(len(post), 1)
@@ -421,13 +457,10 @@ class TagsTests(unittest.TestCase):
                         post[0][1])
 
     def test_partial_failure_prints_added_lines_and_exits_1(self):
-        space_tags = json.dumps({"tags": [
-            {"name": "first"}, {"name": "second"},
-        ]}).encode()
+        self.save("first", "second")
         task = json.dumps(TASK_WITH_TAGS).encode()
         routes = {
             "/task/DEV-1234": (200, {}, task),
-            "GET /space/90120000003/tag": (200, {}, space_tags),
             "POST /task/DEV-1234/tag/first": (200, {}, b""),
             "POST /task/DEV-1234/tag/second": (
                 400, {}, json.dumps({"err": "Tag not in Space", "ECODE": "X_1"}).encode()),
