@@ -1326,6 +1326,12 @@ checklists:
   name and items it is about to remove, then sends the DELETE — so a wrong
   id never causes a silent delete.
 
+comments:
+  Comments are written as markdown files and posted as ClickUp rich text;
+  `clickup comment --help` lists the supported markdown and the @[...] mention
+  syntax. Check a comment with --dry-run before posting it: it prints the
+  exact request body and sends nothing.
+
 output:
   Default output is compact and human-readable. --json prints the raw API
   response instead (pretty-printed JSON).
@@ -1340,6 +1346,9 @@ examples:
   clickup task update DEV-1234 --markdown-file DEV-1234.md
   clickup tags add DEV-1234 "app release" "to discuss"
   clickup item edit 9b1f... 7c4a... --resolved
+  clickup comment list DEV-1234
+  clickup comment create DEV-1234 --file note.md --dry-run
+  clickup attachment upload DEV-1234 ./screenshot.png
 """
 
 
@@ -1411,7 +1420,7 @@ def add_common(parser):
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="clickup",
-        description="Read and update ClickUp tasks, their tags and checklists"
+        description="Read and update ClickUp tasks: tags, checklists, comments and attachments"
                     " (ClickUp API v2).",
         epilog=ROOT_EPILOG, formatter_class=HelpFormatter)
     parser.add_argument("--json", action="store_true", default=False,
