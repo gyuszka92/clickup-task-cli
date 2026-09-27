@@ -98,6 +98,21 @@ def run_main(argv, api_base):
     return code, out.getvalue(), err.getvalue()
 
 
+@contextlib.contextmanager
+def snapshot_output_at_delete():
+    """Record what run_main's captured stdout/stderr held when the DELETE was sent."""
+    seen = {}
+    real = clickup.api_request
+
+    def spy(method, *args, **kwargs):
+        if method == "DELETE":
+            seen["stdout"], seen["stderr"] = sys.stdout.getvalue(), sys.stderr.getvalue()
+        return real(method, *args, **kwargs)
+
+    with unittest.mock.patch.object(clickup, "api_request", spy):
+        yield seen
+
+
 class FormatTests(unittest.TestCase):
     def test_compact_view(self):
         text = clickup.format_task(FIXTURE)
@@ -441,6 +456,29 @@ class TagsTests(unittest.TestCase):
         self.assertNotIn("app release", out)  # nothing has been removed yet
         self.assertFalse(any(r[0] == "DELETE" for r in srv.requests))
 
+    def test_malformed_saved_list_is_a_usage_error_with_no_post(self):
+        self.save("placeholder")
+        data = json.loads(self.tags_file.read_text(encoding="utf-8"))
+        data["spaces"]["90120000003"]["tags"] = "abc"
+        self.tags_file.write_text(json.dumps(data), encoding="utf-8")
+        with FakeServer({"/task/": (200, {}, json.dumps(TASK_WITH_TAGS).encode())}) as srv:
+            code, out, err = run_main(["tags", "add", "DEV-1234", "a"], srv.base)
+        self.assertEqual(code, 2, err)
+        self.assertIn("is not a list of names", err)
+        self.assertFalse(any(r[0] == "POST" for r in srv.requests))
+
+    def test_duplicate_names_are_sent_once(self):
+        self.save("app release")
+        routes = {
+            "/task/DEV-1234": (200, {}, json.dumps(TASK_WITH_TAGS).encode()),
+            "POST /task/DEV-1234/tag/": (200, {}, b"{}"),
+        }
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(
+                ["tags", "add", "DEV-1234", "app release", "APP RELEASE"], srv.base)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len([r for r in srv.requests if r[0] == "POST"]), 1)
+
     def test_tag_name_with_slash_is_url_encoded(self):
         self.save("qa/dev")
         task = json.dumps(TASK_WITH_TAGS).encode()
@@ -528,11 +566,11 @@ class ChecklistTests(unittest.TestCase):
             "/task/DEV-1234": (200, {}, task),
             "DELETE /checklist/9b1fc...-cl-1": (200, {}, b""),
         }
-        with FakeServer(routes) as srv:
+        with FakeServer(routes) as srv, snapshot_output_at_delete() as seen:
             code, out, err = run_main(
                 ["checklist", "delete", "DEV-1234", "9b1fc...-cl-1"], srv.base)
         self.assertEqual(code, 0, err)
-        # The record is on stdout before the DELETE is recorded in srv.requests.
+        self.assertIn("[checklist 9b1fc...-cl-1]", seen["stdout"])
         self.assertIn("deleting from DEV-1234:", out)
         self.assertIn("[checklist 9b1fc...-cl-1]", out)
         self.assertTrue(out.endswith("deleted checklist 9b1fc...-cl-1\n"))
@@ -542,6 +580,20 @@ class ChecklistTests(unittest.TestCase):
         self.assertEqual(len(get), 1)
         # The GET happened before the DELETE so the record is correct.
         self.assertLess(srv.requests.index(get[0]), srv.requests.index(delete[0]))
+
+    def test_json_delete_records_on_stderr_before_sending(self):
+        task = json.dumps(TASK_WITH_TAGS).encode()
+        routes = {
+            "/task/DEV-1234": (200, {}, task),
+            "DELETE /checklist/9b1fc...-cl-1": (200, {}, b"{}"),
+        }
+        with FakeServer(routes) as srv, snapshot_output_at_delete() as seen:
+            code, out, err = run_main(
+                ["checklist", "delete", "DEV-1234", "9b1fc...-cl-1", "--json"], srv.base)
+        self.assertEqual(code, 0, err)
+        self.assertIn("[checklist 9b1fc...-cl-1]", seen["stderr"])
+        self.assertEqual(seen["stdout"], "")
+        self.assertEqual(json.loads(out)["response"], {})
 
 
 class ItemTests(unittest.TestCase):

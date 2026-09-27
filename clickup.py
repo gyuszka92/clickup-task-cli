@@ -164,6 +164,16 @@ def print_json(data):
     print(json.dumps(data, indent=2, ensure_ascii=False))
 
 
+def print_delete_record(task_id, checklist, as_json):
+    # Flushed before the DELETE so a killed process still leaves the record; stderr under --json
+    # keeps stdout a single JSON document.
+    out = sys.stderr if as_json else sys.stdout
+    print(f"deleting from {task_id}:", file=out)
+    for line in format_checklist(checklist):
+        print(line, file=out)
+    out.flush()
+
+
 # ---------- formatting ----------
 
 def human_size(size):
@@ -477,6 +487,10 @@ def saved_tags_for(space_id, target):
     if not isinstance(entry, dict) or not entry.get("tags"):
         raise CliError(f"error: no saved tag list for Space {space_id}"
                        f"\nhint: {set_hint(target)}", EXIT_USAGE)
+    tags = entry["tags"]
+    if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
+        raise CliError(f"error: the saved tag list for Space {space_id} in {tags_file_path()}"
+                       f" is not a list of names\nhint: {set_hint(target)}", EXIT_USAGE)
     return entry
 
 
@@ -488,8 +502,12 @@ def task_space_id(task):
 
 
 def _stripped_names(raw):
-    out = [n.strip() for n in raw]
-    out = [n for n in out if n]
+    out = []
+    seen = set()
+    for n in (n.strip() for n in raw):
+        if n and n.casefold() not in seen:
+            seen.add(n.casefold())
+            out.append(n)
     if not out:
         raise CliError("error: no tag names provided (empty after stripping)", EXIT_USAGE)
     return out
@@ -614,7 +632,7 @@ def cmd_tags_remove(args):
                                query=task_query(args.task_id, args.workspace))
             responses.append(resp)
             if not args.json:
-                print(f"removed tag '{name}' from {args.task_id}")
+                print(f"removed tag '{canonical}' from {args.task_id}")
     except CliError:
         if args.json and responses:
             print_json(responses)
@@ -634,7 +652,7 @@ def cmd_checklist_create(args):
     if args.json:
         print_json(resp)
         return
-    checklist_id = (resp.get("checklist") or {}).get("id")
+    checklist_id = ((resp or {}).get("checklist") or {}).get("id")
     if checklist_id:
         print(f"created checklist '{args.name}' [checklist {checklist_id}] on {args.task_id}")
     else:
@@ -667,10 +685,7 @@ def cmd_checklist_delete(args):
     token = load_token()
     task = get_task(args.task_id, args.workspace, token)
     checklist = find_checklist(task, args.checklist_id)
-    if not args.json:
-        print(f"deleting from {args.task_id}:")
-        for line in format_checklist(checklist):
-            print(line)
+    print_delete_record(args.task_id, checklist, args.json)
     response = api_request("DELETE", f"/checklist/{path_part(args.checklist_id)}", token)
     if args.json:
         print_json({"deleted": checklist, "response": response})
@@ -681,7 +696,7 @@ def cmd_checklist_delete(args):
 # ---------- item commands ----------
 
 def _resolve_item_id(resp, name):
-    items = flatten_items((resp.get("checklist") or {}).get("items") or [])
+    items = flatten_items(((resp or {}).get("checklist") or {}).get("items") or [])
     matches = [i for i in items if i.get("name") == name]
     if not matches:
         return None
@@ -749,11 +764,8 @@ def cmd_item_delete(args):
     checklist, item = find_item(task, args.item_id)
     subtree = item_subtree(checklist, item)
     n_extra = max(0, len(subtree.get("items") or []) - 1)
-    if not args.json:
-        print(f"deleting from {args.task_id}:")
-        for line in format_checklist(subtree):
-            print(line)
-    path = f"/checklist/{path_part(checklist.get('id'))}/checklist_item/{path_part(args.item_id)}"
+    print_delete_record(args.task_id, subtree, args.json)
+    path =f"/checklist/{path_part(checklist.get('id'))}/checklist_item/{path_part(args.item_id)}"
     response = api_request("DELETE", path, token)
     if args.json:
         print_json({"deleted": subtree, "response": response})
@@ -1003,7 +1015,8 @@ def build_parser():
                     " checklist it is about to remove (with its items) before sending the DELETE."
                     " A wrong checklist id is refused (exit 2, no DELETE) and the hint lists the"
                     " task's current checklists."
-                    "\n--json prints `{\"deleted\": <checklist object>, \"response\": <raw body>}`.",
+                    "\n--json prints `{\"deleted\": <checklist object>, \"response\": <raw body>}`;"
+                    " the record still goes to stderr before the DELETE.",
         epilog="examples:\n"
                "  clickup checklist delete DEV-1234 9b1fc...",
         formatter_class=HelpFormatter)
@@ -1080,7 +1093,8 @@ def build_parser():
                     " item (with any nested children) it is about to remove before sending the"
                     " DELETE. A wrong item id is refused (exit 2, no DELETE) — see `clickup task"
                     " get`."
-                    "\n--json prints `{\"deleted\": <subtree>, \"response\": <raw body>}`.",
+                    "\n--json prints `{\"deleted\": <subtree>, \"response\": <raw body>}`;"
+                    " the record still goes to stderr before the DELETE.",
         epilog="examples:\n  clickup item delete DEV-1234 7c4a...",
         formatter_class=HelpFormatter)
     add_task_id(i_delete)
