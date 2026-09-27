@@ -70,8 +70,13 @@ class LiveTaskTests(unittest.TestCase):
         cls.url = created.get("url") or f"https://app.clickup.com/t/{cls.task_id}"
         cls.custom_id = None
         try:
-            # The create response can carry custom_id null; the task read has it.
-            cls.custom_id = created.get("custom_id") or clickup.get_task(cls.task_id, "", cls.token).get("custom_id")
+            # ClickUp assigns the custom id asynchronously: create and the first reads can say null.
+            cls.custom_id = created.get("custom_id")
+            for _ in range(10):
+                if cls.custom_id:
+                    break
+                time.sleep(2)
+                cls.custom_id = clickup.get_task(cls.task_id, "", cls.token).get("custom_id")
             cls.name = created["name"]
             print(f"\ncreated test task {cls.custom_id} {cls.url}", file=sys.stderr)
             checklist = clickup.api_request("POST", f"/task/{cls.task_id}/checklist", cls.token,
