@@ -100,6 +100,10 @@ class LiveTaskTests(unittest.TestCase):
     def tearDownClass(cls):
         if os.environ.get("CLICKUP_TEST_KEEP") == "1":
             print(f"\nkept test task {cls.custom_id} for review: {cls.url}", file=sys.stderr)
+            # Kept entries count in the owner's real time reports until deleted.
+            for entry_id in cls.time_entries:
+                print(f"KEPT TIME ENTRY - delete after review: clickup time delete {entry_id}",
+                      file=sys.stderr)
             return
         # Deleting the task does not delete its time entries, so they go first.
         for entry_id in cls.time_entries:
