@@ -60,6 +60,7 @@ class LiveTaskTests(unittest.TestCase):
         config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         cls.token = clickup.load_token()
         cls.tag = config["tag"]
+        cls.time_entries = []
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
         body = {"name": f"clickup-cli test {stamp} — safe to delete", "markdown_content": SEED,
                 "tags": [cls.tag]}
@@ -100,6 +101,13 @@ class LiveTaskTests(unittest.TestCase):
         if os.environ.get("CLICKUP_TEST_KEEP") == "1":
             print(f"\nkept test task {cls.custom_id} for review: {cls.url}", file=sys.stderr)
             return
+        # Deleting the task does not delete its time entries, so they go first.
+        for entry_id in cls.time_entries:
+            try:
+                clickup.api_request("DELETE", clickup.time_path(clickup.DEFAULT_WORKSPACE, entry_id),
+                                    cls.token)
+            except clickup.CliError as exc:
+                print(f"\nFAILED to delete test time entry {entry_id}: {exc}", file=sys.stderr)
         # Deletes only the task this run created, by the id its create call returned.
         try:
             clickup.api_request("DELETE", f"/task/{cls.task_id}", cls.token)
@@ -483,6 +491,64 @@ class LiveTaskTests(unittest.TestCase):
         self.assertIn(f"  !task[{self.task_id}]", out)
         bad = cli("comment", "create", self.task_id, "--file", self.md_file("@task[ZZZ-999999999]\n"))
         self.assertEqual(bad.returncode, 2, bad.stderr)
+
+    # ---- time entries ----
+
+    def add_entry(self, *argv):
+        out = self.assert_ok(cli("time", "add", *argv))
+        entry_id = re.search(r"\[entry (\d+)\]", out).group(1)
+        type(self).time_entries.append(entry_id)
+        return entry_id
+
+    def entry_line(self, entry_id, task):
+        lines = self.assert_ok(cli("time", "list", task)).splitlines()
+        found = [i for i, line in enumerate(lines) if line.startswith(f"[entry {entry_id}] ")]
+        return (lines[found[0]], lines[found[0] + 1]) if found else (None, None)
+
+    def test_24_time_entry_cycle(self):
+        if not self.custom_id:
+            self.skipTest("the list's Space has no custom task ids")
+        entry_id = self.add_entry(self.custom_id, "--duration", "1h30m",
+                                  "--description", "live cycle őű")
+        line, desc = self.entry_line(entry_id, self.custom_id)
+        self.assertIsNotNone(line, "new entry not listed")
+        self.assertIn(" · 1h30m · not billable", line)
+        self.assertEqual(desc, "  live cycle őű")
+        self.assertIn("1h30m", self.entry_line(entry_id, self.task_id)[0])
+
+        self.assert_ok(cli("time", "edit", entry_id, "--duration", "45m"))
+        line, desc = self.entry_line(entry_id, self.custom_id)
+        self.assertIn(" · 45m · ", line)
+        self.assertEqual(desc, "  live cycle őű")
+
+        start = time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() - 3 * 3600))
+        self.assert_ok(cli("time", "edit", entry_id, "--start", start, "--billable"))
+        line, _ = self.entry_line(entry_id, self.custom_id)
+        self.assertIn(f" · {start} ", line)
+        self.assertIn(" · 45m · billable", line)
+
+        bad = cli("time", "edit", "999999999999", "--duration", "1h")
+        self.assertEqual(bad.returncode, 2, bad.stderr)
+        bad = cli("time", "list", "DEV-99999999")
+        self.assertEqual(bad.returncode, 2, bad.stderr)
+
+        out = self.assert_ok(cli("time", "delete", entry_id))
+        self.assertTrue(out.startswith(f"deleting time entry on {self.custom_id}:\n[entry {entry_id}]"), out)
+        type(self).time_entries.remove(entry_id)
+        self.assertEqual(self.entry_line(entry_id, self.custom_id), (None, None))
+        bad = cli("time", "delete", entry_id)
+        self.assertEqual(bad.returncode, 2, bad.stderr)
+        bad = cli("time", "edit", entry_id, "--duration", "1h")
+        self.assertEqual(bad.returncode, 2, bad.stderr)
+
+    def test_25_time_entry_kept_for_ui(self):
+        start = time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() - 3 * 3600))
+        entry_id = self.add_entry(self.task_id, "--duration", "2h", "--start", start,
+                                  "--description", "clickup-cli live test")
+        line, _ = self.entry_line(entry_id, self.task_id)
+        self.assertIn(f" · {start} ", line)
+        print(f"\ntime entry {entry_id}: 2h from {start} local, 'clickup-cli live test'",
+              file=sys.stderr)
 
     # ---- custom-id variants ----
 
