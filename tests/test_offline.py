@@ -1319,7 +1319,8 @@ class TimeCommandTests(unittest.TestCase):
         self.assertIn("hint: this usually means a wrong task id", err)
 
     def test_edit_sends_only_what_changed(self):
-        routes = {f"PUT {TIME_PATH}/": (200, {}, json.dumps({"data": [ENTRY]}).encode())}
+        routes = {f"GET {TIME_PATH}/": (200, {}, json.dumps({"data": ENTRY}).encode()),
+                  f"PUT {TIME_PATH}/": (200, {}, json.dumps({"data": [ENTRY]}).encode())}
         cases = ((["--duration", "45m"], {"duration": 2700000}),
                  (["--start", "2026-09-28 09:15"], {"start": clickup.parse_start("2026-09-28 09:15")}),
                  (["--description", ""], {"description": ""}),
@@ -1327,8 +1328,10 @@ class TimeCommandTests(unittest.TestCase):
         for argv, expected in cases:
             code, out, err, requests, _ = self.run_time(routes, "edit", "5281448254700684646", *argv)
             self.assertEqual(code, 0, err)
-            self.assertEqual(requests[0][:2], ("PUT", f"{TIME_PATH}/5281448254700684646"))
-            self.assertEqual(self.body(requests[0]), expected, argv)
+            self.assertEqual([r[:2] for r in requests],
+                             [("GET", f"{TIME_PATH}/5281448254700684646"),
+                              ("PUT", f"{TIME_PATH}/5281448254700684646")])
+            self.assertEqual(self.body(requests[1]), expected, argv)
             self.assertTrue(out.startswith("updated entry 5281448254700684646: "))
 
     def test_edit_without_change_or_with_bad_input_sends_nothing(self):
@@ -1339,10 +1342,12 @@ class TimeCommandTests(unittest.TestCase):
         code, _, _, requests, _ = self.run_time({}, "edit", "abc", "--duration", "1h")
         self.assertEqual((code, requests), (2, []))
 
-    def test_edit_wrong_id(self):
-        routes = {f"PUT {TIME_PATH}/": (200, {}, b'{"data": null}')}
-        code, out, err, _, _ = self.run_time(routes, "edit", "999", "--duration", "1h")
+    def test_edit_wrong_or_deleted_id_sends_no_put(self):
+        routes = {f"GET {TIME_PATH}/": (200, {}, b'{"data": null}'),
+                  f"PUT {TIME_PATH}/": (200, {}, json.dumps({"data": [ENTRY]}).encode())}
+        code, out, err, requests, _ = self.run_time(routes, "edit", "999", "--duration", "1h")
         self.assertEqual((code, out), (2, ""))
+        self.assertFalse(any(r[0] == "PUT" for r in requests))
         self.assertIn("error: time entry 999 not found", err)
         self.assertIn("hint: time entry ids come from clickup time list", err)
 

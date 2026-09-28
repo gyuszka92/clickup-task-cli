@@ -1493,7 +1493,7 @@ def entry_not_found(entry_id):
 
 
 def get_time_entry(entry_id, workspace, token):
-    # A wrong entry id is HTTP 200 with "data": null, not an error.
+    # A wrong or deleted entry id is HTTP 200 with "data": null, not an error.
     entry = (api_request("GET", time_path(workspace, entry_id), token) or {}).get("data")
     if not isinstance(entry, dict):
         raise entry_not_found(entry_id)
@@ -1577,10 +1577,10 @@ def cmd_time_edit(args):
     if not body:
         raise CliError("error: at least one change is required (--duration, --start,"
                        " --description, --billable/--no-billable)", EXIT_USAGE)
-    resp = api_request("PUT", time_path(args.workspace, args.entry_id), load_token(), body=body)
-    # A wrong entry id changes nothing and comes back as HTTP 200 with "data": null.
-    if not (resp or {}).get("data"):
-        raise entry_not_found(args.entry_id)
+    token = load_token()
+    # ClickUp accepts a PUT to a deleted entry and reports success; only the GET refuses it.
+    get_time_entry(args.entry_id, args.workspace, token)
+    resp = api_request("PUT", time_path(args.workspace, args.entry_id), token, body=body)
     if args.json:
         print_json(resp)
         return
