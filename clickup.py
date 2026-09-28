@@ -1392,9 +1392,9 @@ def parse_duration(text):
     if match and any(match.groups()):
         hours, minutes = (float(g) if g else 0.0 for g in match.groups())
         ms = round((hours * 3600 + minutes * 60) * 1000)
-        if 0 < ms <= MAX_DURATION_MS:
+        if 60000 <= ms <= MAX_DURATION_MS:
             return ms
-    raise CliError(f"error: bad duration '{text}' (more than 0, at most 24h)\n"
+    raise CliError(f"error: bad duration '{text}' (at least 1m, at most 24h)\n"
                    "hint: use forms like 1h30m, 90m or 1.5h", EXIT_USAGE)
 
 
@@ -1483,6 +1483,15 @@ def entry_on_task(entry, task_id):
     return is_custom_id(task_id) and task_id.upper() == str(task.get("custom_id") or "").upper()
 
 
+def timing_body(start, duration):
+    # The ClickUp UI draws an entry's end right only after a PUT carrying all three fields;
+    # the API reads back a correct end either way.
+    if start + duration > time.time() * 1000 + 60000:
+        raise CliError(f"error: the entry would end in the future ({format_ms_local(start + duration)})\n"
+                       "hint: --start is local time; an HH:MM start means today", EXIT_USAGE)
+    return {"start": start, "end": start + duration, "duration": duration}
+
+
 def time_path(workspace, entry_id=None):
     path = f"/team/{path_part(workspace)}/time_entries"
     return f"{path}/{path_part(entry_id)}" if entry_id else path
@@ -1526,28 +1535,43 @@ def cmd_time_list(args):
     running = sum(1 for d in done if d < 0)
     total = sum(d for d in done if d > 0)
     extra = f", {running} running" if running else ""
-    print(f"total: {format_duration(total)} in {len(entries)} entries {window}{extra}")
+    print(f"total: {format_duration(total) if total else '0m'} in {len(entries)} entries {window}{extra}")
 
 
 def cmd_time_add(args):
     duration = parse_duration(args.duration)
-    start = parse_start(args.start) if args.start else int(time.time() * 1000) - duration
-    body = {"tid": args.task_id, "start": start, "duration": duration}
+    if args.start:
+        start = parse_start(args.start)
+    else:
+        # Ends at the current whole minute: `list` shows only entries ended by ClickUp's own
+        # clock, and a local clock a few seconds ahead would hide a just-added entry.
+        start = int(time.time() // 60) * 60000 - duration
+    timing = timing_body(start, duration)
+    body = {"tid": args.task_id, **timing}
     if args.description is not None:
         body["description"] = args.description
     if args.billable:
         body["billable"] = True
+    token = load_token()
     try:
-        resp = api_request("POST", time_path(args.workspace), load_token(),
+        resp = api_request("POST", time_path(args.workspace), token,
                            query=task_query(args.task_id, args.workspace), body=body)
     except ApiError as exc:
         if exc.ecode == "TIMEENTRY_053":
             raise CliError(f"{exc}\nhint: this usually means a wrong task id", EXIT_USAGE)
         raise
+    entry_id = ((resp or {}).get("data") or {}).get("id")
+    if entry_id:
+        # A created entry shows in the ClickUp UI as ending at 2:00 am until this PUT.
+        try:
+            api_request("PUT", time_path(args.workspace, entry_id), token, body=timing)
+        except ApiError as exc:
+            raise CliError(f"{exc}\nhint: entry {entry_id} was created; the ClickUp UI may show"
+                           f" its end wrong until clickup time edit {entry_id} --duration ...",
+                           EXIT_API)
     if args.json:
         print_json(resp)
         return
-    entry_id = ((resp or {}).get("data") or {}).get("id")
     what = f"added {format_duration(duration)} to {args.task_id}, starting {format_ms_local(start)}"
     if entry_id:
         print(f"{what} [entry {entry_id}]")
@@ -1557,14 +1581,12 @@ def cmd_time_add(args):
 
 def cmd_time_edit(args):
     body, parts = {}, []
-    if args.duration is not None:
-        body["duration"] = parse_duration(args.duration)
-        parts.append(f"duration={format_duration(body['duration'])}")
-    if args.start is not None:
-        # Sent without "end": ClickUp keeps the duration and moves the end. "end" alone would
-        # leave the stored duration unchanged and the entry inconsistent.
-        body["start"] = parse_start(args.start)
-        parts.append(f"start={format_ms_local(body['start'])}")
+    duration = parse_duration(args.duration) if args.duration is not None else None
+    start = parse_start(args.start) if args.start is not None else None
+    if duration is not None:
+        parts.append(f"duration={format_duration(duration)}")
+    if start is not None:
+        parts.append(f"start={format_ms_local(start)}")
     if args.description is not None:
         body["description"] = args.description
         parts.append(f"description='{args.description}'")
@@ -1574,12 +1596,19 @@ def cmd_time_edit(args):
     elif args.no_billable:
         body["billable"] = False
         parts.append("billable=false")
-    if not body:
+    if not parts:
         raise CliError("error: at least one change is required (--duration, --start,"
                        " --description, --billable/--no-billable)", EXIT_USAGE)
     token = load_token()
     # ClickUp accepts a PUT to a deleted entry and reports success; only the GET refuses it.
-    get_time_entry(args.entry_id, args.workspace, token)
+    entry = get_time_entry(args.entry_id, args.workspace, token)
+    if duration is not None or start is not None:
+        old_duration, old_start = _ms(entry.get("duration")), _ms(entry.get("start"))
+        if old_duration is None or old_duration < 0 or old_start is None:
+            raise CliError(f"error: time entry {args.entry_id} is a running timer\n"
+                           "hint: stop the timer in ClickUp first", EXIT_USAGE)
+        body.update(timing_body(old_start if start is None else start,
+                                old_duration if duration is None else duration))
     resp = api_request("PUT", time_path(args.workspace, args.entry_id), token, body=body)
     if args.json:
         print_json(resp)
@@ -2177,10 +2206,10 @@ def build_parser():
         formatter_class=HelpFormatter)
     add_task_id(t_add)
     t_add.add_argument("--duration", required=True, metavar="D",
-                       help="how long: 1h30m, 90m, 1.5h (more than 0, at most 24h)")
+                       help="how long: 1h30m, 90m, 1.5h (at least 1m, at most 24h)")
     t_add.add_argument("--start", metavar="TIME", default=None,
                        help="local start: 'YYYY-MM-DD HH:MM' or 'HH:MM' (today);"
-                            " default: the entry ends now")
+                            " default: the entry ends now. The entry may not end in the future")
     t_add.add_argument("--description", metavar="TEXT", default=None,
                        help="what the time was spent on")
     t_add.add_argument("--billable", action="store_true", help="mark the entry billable")
@@ -2191,8 +2220,9 @@ def build_parser():
         "edit", help="change an entry's duration, start, description or billable flag",
         description="Change one of your time entries. Only what you pass is changed. --start"
                     " moves the whole entry and keeps its duration; --duration keeps the start and"
-                    " moves the end. At least one change is required. A wrong entry id changes"
-                    " nothing and exits 2.",
+                    " moves the end; the entry may not end in the future. A running timer's start"
+                    " and duration cannot be changed. At least one change is required. A wrong"
+                    " entry id changes nothing and exits 2.",
         epilog="examples:\n"
                "  clickup time edit 5281448254700684646 --duration 45m\n"
                "  clickup time edit 5281448254700684646 --start \"2026-09-28 09:15\"\n"

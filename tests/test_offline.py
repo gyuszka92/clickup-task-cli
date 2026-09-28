@@ -1172,7 +1172,8 @@ class TimeParseTests(unittest.TestCase):
             self.assertEqual(clickup.parse_duration(text), ms, text)
 
     def test_bad_durations(self):
-        for text in ("", "abc", "0m", "25h", "90", "30m1h", "1h foo", "1s", "-30m", "1h1h"):
+        for text in ("", "abc", "0m", "25h", "90", "30m1h", "1h foo", "1s", "-30m", "1h1h",
+                     "0.01h", "0.5m"):
             with self.assertRaises(clickup.CliError) as ctx:
                 clickup.parse_duration(text)
             self.assertEqual(ctx.exception.exit_code, 2, text)
@@ -1278,7 +1279,8 @@ class TimeCommandTests(unittest.TestCase):
             self.assertIn("error: task DEV-9999 not found", err)
 
     def test_add_default_start_ends_now(self):
-        routes = {f"POST {TIME_PATH}": (200, {}, json.dumps({"data": ENTRY}).encode())}
+        routes = {f"POST {TIME_PATH}": (200, {}, json.dumps({"data": ENTRY}).encode()),
+                  f"PUT {TIME_PATH}/": (200, {}, json.dumps({"data": [ENTRY]}).encode())}
         now = int(time.time() * 1000)
         code, out, err, requests, _ = self.run_time(
             routes, "add", "DEV-1234", "--duration", "1h30m", "--description", "code review")
@@ -1288,7 +1290,12 @@ class TimeCommandTests(unittest.TestCase):
         self.assertEqual({k: body[k] for k in ("tid", "duration", "description")},
                          {"tid": "DEV-1234", "duration": 5400000, "description": "code review"})
         self.assertNotIn("billable", body)
-        self.assertLess(abs(body["start"] + body["duration"] - now), 5000)
+        self.assertEqual(body["start"] % 60000, 0)
+        self.assertLess(abs(body["start"] + body["duration"] - now), 65000)
+        self.assertEqual(body["end"], body["start"] + body["duration"])
+        self.assertEqual(requests[1][:2], ("PUT", f"{TIME_PATH}/5281448254700684646"))
+        self.assertEqual(self.body(requests[1]),
+                         {k: body[k] for k in ("start", "end", "duration")})
         self.assertTrue(out.startswith("added 1h30m to DEV-1234, starting "))
         self.assertTrue(out.endswith(" [entry 5281448254700684646]\n"))
 
@@ -1298,13 +1305,23 @@ class TimeCommandTests(unittest.TestCase):
             routes, "add", "869abc123", "--duration", "45m", "--start", "2026-09-28 09:15", "--billable")
         self.assertEqual(code, 0, err)
         body = self.body(requests[0])
+        start = clickup.parse_start("2026-09-28 09:15")
         self.assertEqual(body, {"tid": "869abc123", "duration": 2700000, "billable": True,
-                                "start": clickup.parse_start("2026-09-28 09:15")})
+                                "start": start, "end": start + 2700000})
         self.assertEqual(self.query(requests[0]), {})
+        self.assertEqual(len(requests), 1)
         self.assertIn("(id not returned; see clickup time list 869abc123)", out)
 
+    def test_add_failed_follow_up_put_names_the_created_entry(self):
+        routes = {f"POST {TIME_PATH}": (200, {}, json.dumps({"data": ENTRY}).encode()),
+                  f"PUT {TIME_PATH}/": (500, {}, b'{"err": "boom", "ECODE": "X"}')}
+        code, out, err, _, _ = self.run_time(routes, "add", "DEV-1234", "--duration", "1h")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("hint: entry 5281448254700684646 was created", err)
+
     def test_add_bad_input_sends_nothing(self):
-        for argv in (["--duration", "90"], ["--duration", "1h", "--start", "tomorrow"]):
+        for argv in (["--duration", "90"], ["--duration", "1h", "--start", "tomorrow"],
+                     ["--duration", "1h", "--start", "2099-01-01 09:00"]):
             code, out, err, requests, _ = self.run_time({}, "add", "DEV-1234", *argv)
             self.assertEqual(code, 2, argv)
             self.assertEqual(requests, [])
@@ -1321,8 +1338,13 @@ class TimeCommandTests(unittest.TestCase):
     def test_edit_sends_only_what_changed(self):
         routes = {f"GET {TIME_PATH}/": (200, {}, json.dumps({"data": ENTRY}).encode()),
                   f"PUT {TIME_PATH}/": (200, {}, json.dumps({"data": [ENTRY]}).encode())}
-        cases = ((["--duration", "45m"], {"duration": 2700000}),
-                 (["--start", "2026-09-28 09:15"], {"start": clickup.parse_start("2026-09-28 09:15")}),
+        old_start, new_start = int(ENTRY["start"]), clickup.parse_start("2026-09-28 09:15")
+        cases = ((["--duration", "45m"],
+                  {"start": old_start, "end": old_start + 2700000, "duration": 2700000}),
+                 (["--start", "2026-09-28 09:15"],
+                  {"start": new_start, "end": new_start + 5400000, "duration": 5400000}),
+                 (["--start", "2026-09-28 09:15", "--duration", "45m"],
+                  {"start": new_start, "end": new_start + 2700000, "duration": 2700000}),
                  (["--description", ""], {"description": ""}),
                  (["--no-billable"], {"billable": False}))
         for argv, expected in cases:
@@ -1341,6 +1363,17 @@ class TimeCommandTests(unittest.TestCase):
             self.assertEqual(requests, [])
         code, _, _, requests, _ = self.run_time({}, "edit", "abc", "--duration", "1h")
         self.assertEqual((code, requests), (2, []))
+
+    def test_edit_timing_of_running_or_into_future_sends_no_put(self):
+        running = entry_record("5281448254700684648", -1790591387651)
+        cases = ((running, ["--duration", "1h"], "is a running timer"),
+                 (ENTRY, ["--start", "2099-01-01 09:00"], "would end in the future"))
+        for entry, argv, message in cases:
+            routes = {f"GET {TIME_PATH}/": (200, {}, json.dumps({"data": entry}).encode())}
+            code, _, err, requests, _ = self.run_time(routes, "edit", entry["id"], *argv)
+            self.assertEqual(code, 2, argv)
+            self.assertEqual([r[0] for r in requests], ["GET"])
+            self.assertIn(message, err)
 
     def test_edit_wrong_or_deleted_id_sends_no_put(self):
         routes = {f"GET {TIME_PATH}/": (200, {}, b'{"data": null}'),
