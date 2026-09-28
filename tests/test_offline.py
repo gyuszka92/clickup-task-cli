@@ -10,8 +10,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import unittest.mock
+import urllib.parse
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -199,6 +202,7 @@ class SubprocessTests(unittest.TestCase):
             ["item"], ["item", "create"], ["item", "edit"], ["item", "delete"],
             ["comment"], ["comment", "list"], ["comment", "thread"], ["comment", "create"],
             ["comment", "edit"], ["comment", "delete"],
+            ["time"], ["time", "list"], ["time", "add"], ["time", "edit"], ["time", "delete"],
             ["attachment"], ["attachment", "upload"],
         )
         for args in cases:
@@ -1159,6 +1163,216 @@ class CommentDeleteTests(unittest.TestCase):
             code, _, _, _, requests = self.run_delete(*argv)
             self.assertEqual(code, 2, argv)
             self.assertEqual(requests, [])
+
+
+class TimeParseTests(unittest.TestCase):
+    def test_durations(self):
+        for text, ms in (("1h30m", 5400000), ("1h 30m", 5400000), ("90m", 5400000),
+                         ("1.5h", 5400000), ("0.25h", 900000), ("2h", 7200000), ("24h", 86400000)):
+            self.assertEqual(clickup.parse_duration(text), ms, text)
+
+    def test_bad_durations(self):
+        for text in ("", "abc", "0m", "25h", "90", "30m1h", "1h foo", "1s", "-30m", "1h1h"):
+            with self.assertRaises(clickup.CliError) as ctx:
+                clickup.parse_duration(text)
+            self.assertEqual(ctx.exception.exit_code, 2, text)
+            self.assertIn("hint: use forms like 1h30m", str(ctx.exception))
+
+    def test_start_forms_are_local_time(self):
+        expected = int(datetime(2026, 9, 28, 9, 15).astimezone().timestamp() * 1000)
+        self.assertEqual(clickup.parse_start("2026-09-28 09:15"), expected)
+        self.assertEqual(clickup.parse_start("2026-09-28T09:15"), expected)
+        today = datetime.combine(datetime.now().date(), datetime.min.time()).replace(hour=9, minute=15)
+        self.assertEqual(clickup.parse_start("09:15"), int(today.astimezone().timestamp() * 1000))
+
+    def test_bad_start(self):
+        for text in ("bad", "2026-09-28", "25:00", "1969-12-31 10:00", "28.09.2026 09:15"):
+            with self.assertRaises(clickup.CliError) as ctx:
+                clickup.parse_start(text)
+            self.assertEqual(ctx.exception.exit_code, 2, text)
+
+    def test_format_duration(self):
+        self.assertEqual([clickup.format_duration(v) for v in
+                          (5400000, "2700000", 7200000, 59999, -1790000000000, None)],
+                         ["1h30m", "45m", "2h", "<1m", "running", "?"])
+
+    def test_format_entry_tolerates_strings_and_ints(self):
+        entry = dict(ENTRY, start=int(ENTRY["start"]), duration=int(ENTRY["duration"]))
+        self.assertEqual(clickup.format_time_entry(entry), clickup.format_time_entry(ENTRY))
+        self.assertEqual(clickup.format_time_entry(ENTRY)[1], "  code review")
+        self.assertRegex(clickup.format_time_entry(ENTRY)[0],
+                         r"^\[entry 5281448254700684646\] Test User · \d{4}-\d\d-\d\d \d\d:\d\d "
+                         r"[+-]\d{4} · 1h30m · not billable$")
+
+
+def entry_record(entry_id, duration, **extra):
+    return {"id": entry_id, "task": {"id": "869abc123", "custom_id": "DEV-1234"},
+            "user": {"id": 1, "username": "Test User"}, "billable": False,
+            "start": "1790591387651", "end": "0", "duration": str(duration),
+            "description": "", **extra}
+
+
+ENTRY = entry_record("5281448254700684646", 5400000, description="code review")
+ENTRIES = {"data": [ENTRY, entry_record("5281448254700684647", 900000, billable=True),
+                    entry_record("5281448254700684648", -1790591387651)]}
+TIME_PATH = "/team/1234567/time_entries"
+
+
+class TimeCommandTests(unittest.TestCase):
+    def run_time(self, routes, *argv):
+        with FakeServer(routes) as srv, snapshot_output_at_delete() as seen:
+            code, out, err = run_main(["time", *argv], srv.base)
+        self.assertNotIn(FAKE_TOKEN, out + err)
+        return code, out, err, srv.requests, seen
+
+    @staticmethod
+    def query(request):
+        return dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(request[1]).query))
+
+    @staticmethod
+    def body(request):
+        return json.loads(request[3].decode("utf-8"))
+
+    def test_list_by_custom_id(self):
+        routes = {f"GET {TIME_PATH}": (200, {}, json.dumps(ENTRIES).encode())}
+        code, out, err, requests, _ = self.run_time(routes, "list", "DEV-1234")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(urllib.parse.urlsplit(requests[0][1]).path, TIME_PATH)
+        self.assertEqual(self.query(requests[0]), {"task_id": "DEV-1234", "custom_task_ids": "true",
+                                                   "team_id": "1234567"})
+        lines = out.splitlines()
+        self.assertTrue(lines[0].startswith("[entry 5281448254700684646] Test User · "))
+        self.assertTrue(lines[0].endswith(" · 1h30m · not billable"))
+        self.assertEqual(lines[1], "  code review")
+        self.assertTrue(lines[2].endswith(" · 15m · billable"))
+        self.assertIn(" · running · ", lines[3])
+        self.assertEqual(lines[-1], "total: 1h45m in 3 entries in the last 30 days, 1 running")
+
+    def test_list_by_internal_id_with_since(self):
+        routes = {f"GET {TIME_PATH}": (200, {}, json.dumps(ENTRIES).encode())}
+        before = int(time.time() * 1000)
+        code, out, err, requests, _ = self.run_time(routes, "list", "869abc123", "--since", "2026-01-01")
+        self.assertEqual(code, 0, err)
+        query = self.query(requests[0])
+        self.assertEqual(query["task_id"], "869abc123")
+        self.assertNotIn("custom_task_ids", query)
+        self.assertEqual(int(query["start_date"]),
+                         int(datetime(2026, 1, 1).astimezone().timestamp() * 1000))
+        self.assertGreaterEqual(int(query["end_date"]), before)
+        self.assertTrue(out.endswith("since 2026-01-01, 1 running\n"))
+
+    def test_list_empty_and_json(self):
+        routes = {f"GET {TIME_PATH}": (200, {}, b'{"data": []}')}
+        code, out, err, _, _ = self.run_time(routes, "list", "DEV-1234")
+        self.assertEqual((code, out), (0, "no time entries by you on DEV-1234 in the last 30 days\n"))
+        routes = {f"GET {TIME_PATH}": (200, {}, json.dumps(ENTRIES).encode())}
+        code, out, err, _, _ = self.run_time(routes, "list", "DEV-1234", "--json")
+        self.assertEqual((code, json.loads(out)), (0, ENTRIES))
+
+    def test_list_filter_ignored_by_clickup_is_a_wrong_task_id(self):
+        routes = {f"GET {TIME_PATH}": (200, {}, json.dumps(ENTRIES).encode())}
+        for argv in (["DEV-9999"], ["DEV-9999", "--json"]):
+            code, out, err, _, _ = self.run_time(routes, "list", *argv)
+            self.assertEqual(code, 2, argv)
+            self.assertEqual(out, "")
+            self.assertIn("error: task DEV-9999 not found", err)
+
+    def test_add_default_start_ends_now(self):
+        routes = {f"POST {TIME_PATH}": (200, {}, json.dumps({"data": ENTRY}).encode())}
+        now = int(time.time() * 1000)
+        code, out, err, requests, _ = self.run_time(
+            routes, "add", "DEV-1234", "--duration", "1h30m", "--description", "code review")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.query(requests[0]), {"custom_task_ids": "true", "team_id": "1234567"})
+        body = self.body(requests[0])
+        self.assertEqual({k: body[k] for k in ("tid", "duration", "description")},
+                         {"tid": "DEV-1234", "duration": 5400000, "description": "code review"})
+        self.assertNotIn("billable", body)
+        self.assertLess(abs(body["start"] + body["duration"] - now), 5000)
+        self.assertTrue(out.startswith("added 1h30m to DEV-1234, starting "))
+        self.assertTrue(out.endswith(" [entry 5281448254700684646]\n"))
+
+    def test_add_start_and_billable(self):
+        routes = {f"POST {TIME_PATH}": (200, {}, b'{"data": {}}')}
+        code, out, err, requests, _ = self.run_time(
+            routes, "add", "869abc123", "--duration", "45m", "--start", "2026-09-28 09:15", "--billable")
+        self.assertEqual(code, 0, err)
+        body = self.body(requests[0])
+        self.assertEqual(body, {"tid": "869abc123", "duration": 2700000, "billable": True,
+                                "start": clickup.parse_start("2026-09-28 09:15")})
+        self.assertEqual(self.query(requests[0]), {})
+        self.assertIn("(id not returned; see clickup time list 869abc123)", out)
+
+    def test_add_bad_input_sends_nothing(self):
+        for argv in (["--duration", "90"], ["--duration", "1h", "--start", "tomorrow"]):
+            code, out, err, requests, _ = self.run_time({}, "add", "DEV-1234", *argv)
+            self.assertEqual(code, 2, argv)
+            self.assertEqual(requests, [])
+            self.assertEqual(err.splitlines()[0][:7], "error: ")
+
+    def test_add_wrong_task_is_a_usage_error(self):
+        body = b'{"err": "You do not have access to this task", "ECODE": "TIMEENTRY_053"}'
+        code, _, err, _, _ = self.run_time({f"POST {TIME_PATH}": (400, {}, body)},
+                                           "add", "DEV-9999", "--duration", "1h")
+        self.assertEqual(code, 2)
+        self.assertIn("TIMEENTRY_053", err)
+        self.assertIn("hint: this usually means a wrong task id", err)
+
+    def test_edit_sends_only_what_changed(self):
+        routes = {f"PUT {TIME_PATH}/": (200, {}, json.dumps({"data": [ENTRY]}).encode())}
+        cases = ((["--duration", "45m"], {"duration": 2700000}),
+                 (["--start", "2026-09-28 09:15"], {"start": clickup.parse_start("2026-09-28 09:15")}),
+                 (["--description", ""], {"description": ""}),
+                 (["--no-billable"], {"billable": False}))
+        for argv, expected in cases:
+            code, out, err, requests, _ = self.run_time(routes, "edit", "5281448254700684646", *argv)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(requests[0][:2], ("PUT", f"{TIME_PATH}/5281448254700684646"))
+            self.assertEqual(self.body(requests[0]), expected, argv)
+            self.assertTrue(out.startswith("updated entry 5281448254700684646: "))
+
+    def test_edit_without_change_or_with_bad_input_sends_nothing(self):
+        for argv in ([], ["--duration", "abc"], ["--start", "x"], ["--billable", "--no-billable"]):
+            code, _, _, requests, _ = self.run_time({}, "edit", "5281448254700684646", *argv)
+            self.assertEqual(code, 2, argv)
+            self.assertEqual(requests, [])
+        code, _, _, requests, _ = self.run_time({}, "edit", "abc", "--duration", "1h")
+        self.assertEqual((code, requests), (2, []))
+
+    def test_edit_wrong_id(self):
+        routes = {f"PUT {TIME_PATH}/": (200, {}, b'{"data": null}')}
+        code, out, err, _, _ = self.run_time(routes, "edit", "999", "--duration", "1h")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("error: time entry 999 not found", err)
+        self.assertIn("hint: time entry ids come from clickup time list", err)
+
+    def test_delete_record_is_out_before_the_delete(self):
+        routes = {f"GET {TIME_PATH}/": (200, {}, json.dumps({"data": ENTRY}).encode()),
+                  f"DELETE {TIME_PATH}/": (200, {}, json.dumps({"data": [ENTRY]}).encode())}
+        code, out, err, requests, seen = self.run_time(routes, "delete", "5281448254700684646")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(seen["stdout"].startswith(
+            "deleting time entry on DEV-1234:\n[entry 5281448254700684646] Test User"), seen["stdout"])
+        self.assertIn("  code review\n", seen["stdout"])
+        self.assertEqual(requests[-1][:2], ("DELETE", f"{TIME_PATH}/5281448254700684646"))
+        self.assertTrue(out.endswith("deleted time entry 5281448254700684646\n"))
+
+    def test_delete_json_record_goes_to_stderr(self):
+        routes = {f"GET {TIME_PATH}/": (200, {}, json.dumps({"data": ENTRY}).encode()),
+                  f"DELETE {TIME_PATH}/": (200, {}, json.dumps({"data": [ENTRY]}).encode())}
+        code, out, err, _, seen = self.run_time(routes, "delete", "5281448254700684646", "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(seen["stdout"], "")
+        self.assertIn("deleting time entry on DEV-1234:", seen["stderr"])
+        self.assertEqual(json.loads(out), {"deleted": ENTRY, "response": {"data": [ENTRY]}})
+
+    def test_delete_wrong_id_sends_no_delete(self):
+        routes = {f"GET {TIME_PATH}/": (200, {}, b'{"data": null}'),
+                  f"DELETE {TIME_PATH}/": (200, {}, b'{"data": null}')}
+        code, out, err, requests, _ = self.run_time(routes, "delete", "999")
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("hint: time entry ids come from clickup time list", err)
+        self.assertFalse(any(r[0] == "DELETE" for r in requests))
 
 
 class TaskLinkTests(TempMarkdown, unittest.TestCase):
