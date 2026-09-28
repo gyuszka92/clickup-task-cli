@@ -5,6 +5,7 @@ import http.server
 import io
 import json
 import os
+import posixpath
 import subprocess
 import sys
 import tempfile
@@ -767,6 +768,7 @@ class ConverterTests(unittest.TestCase):
           {"text": "\n"}]),
         ("no final newline", [{"text": "no final newline\n"}]),
         ("crlf\r\nline\r\n", [{"text": "crlf\nline\n"}]),
+        ("trailing blank lines\n\n\n", [{"text": "trailing blank lines\n"}]),
     ]
 
     LITERAL = ["# heading", "a*b", "2 * 3 * 4", "snake_case_name", "user@example.com",
@@ -891,6 +893,12 @@ class ResolverTests(unittest.TestCase):
         (err,), _ = self.resolve({"GET /team": (401, {}, refused)}, "Ann")
         self.assertEqual(err.exit_code, 2)
         self.assertIn("was refused (Nope [ACCESS_1, HTTP 401])", str(err))
+
+    def test_rate_limited_team_read_stays_an_api_error(self):
+        limited = json.dumps({"err": "Rate limit reached", "ECODE": "APP_002"}).encode()
+        (err,), _ = self.resolve({"GET /team": (429, {}, limited)}, "Ann")
+        self.assertEqual(err.exit_code, 1)
+        self.assertNotIn("refused", str(err))
 
 
 COMMENTS = json.loads((ROOT / "tests" / "fixtures" / "comments.json").read_text(encoding="utf-8"))
@@ -1250,6 +1258,10 @@ class UploadTests(unittest.TestCase):
     def test_multipart_filename_is_quoted_safely(self):
         body, _ = clickup.build_multipart("attachment", 'dir/a\r\n"b".txt', b"x", "text/plain")
         self.assertIn(b'filename="a\\"b\\".txt"', body)
+        # A backslash is a legal filename character on POSIX (on Windows it is a separator).
+        with unittest.mock.patch.object(clickup.os.path, "basename", posixpath.basename):
+            body, _ = clickup.build_multipart("attachment", "odd\\", b"x", "text/plain")
+        self.assertIn(b'filename="odd\\\\"', body)
 
 
 class DownloadTests(unittest.TestCase):

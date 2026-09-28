@@ -392,7 +392,7 @@ def markdown_to_blocks(text, resolve, resolve_task):
     `resolve_task(value) -> (task_id, team_id)` does the same for `@task[...]` / `!task[...]`.
     """
     lines = text.replace("\r\n", "\n").split("\n")
-    if lines and lines[-1] == "":
+    while lines and lines[-1] == "":
         lines.pop()
     segments = []
     i = 0
@@ -586,6 +586,8 @@ def user_resolver(workspace):
             try:
                 teams = (api_request("GET", "/team", token()) or {}).get("teams") or []
             except ApiError as exc:
+                if exc.status not in (401, 403):
+                    raise
                 raise CliError(f"error: cannot look up user '{value}': the workspace member list"
                                f" was refused ({str(exc)[len('error: '):]})\n{USER_HINT}",
                                EXIT_USAGE)
@@ -758,7 +760,7 @@ def _fetch_to_file(url, target):
 def build_multipart(field, filename, data, mime):
     """Return `(body, content_type)` for a multipart/form-data upload of one file."""
     boundary = uuid.uuid4().hex
-    name = os.path.basename(filename).replace("\r", "").replace("\n", "").replace('"', '\\"')
+    name = os.path.basename(filename).replace("\r", "").replace("\n", "").replace("\\", "\\\\").replace('"', '\\"')
     head = (f"--{boundary}\r\n"
             f'Content-Disposition: form-data; name="{field}"; filename="{name}"\r\n'
             f"Content-Type: {mime}\r\n\r\n").encode("utf-8")
@@ -1229,6 +1231,9 @@ def fetch_task_comments(task_id, workspace, token, all_pages):
             break
         seen.update(str(c.get("id")) for c in new)
         comments.extend(new)
+    else:
+        print(f"warning: stopped after {MAX_COMMENT_PAGES} pages; older comments were not read",
+              file=sys.stderr)
     return comments, not all_pages and len(comments) >= COMMENT_PAGE
 
 
@@ -1407,7 +1412,7 @@ comments:
   Comments are written as markdown files and posted as ClickUp rich text;
   `clickup comment --help` lists the supported markdown and the @[...] mention
   syntax. Check a comment with --dry-run before posting it: it prints the
-  exact request body and sends nothing.
+  exact request body and changes nothing in ClickUp.
 
 output:
   Default output is compact and human-readable. --json prints the raw API
@@ -1458,7 +1463,8 @@ task links:
     !task[DEV-1234]                         a preview card (put it on its own line)
 
 Always check a comment with --dry-run first: it prints the exact request body
-and sends nothing. A posted comment notifies the task's assignees and watchers
+and changes nothing in ClickUp (it still reads the users and tasks the comment
+mentions, so it needs the token). A posted comment notifies the task's assignees and watchers
 (ClickUp always does); --notify-all also notifies the author."""
 
 COMMENT_EPILOG = """\
@@ -1489,7 +1495,7 @@ def add_comment_write_args(parser, file_required=True):
     parser.add_argument("--assign", metavar="USER", default=None,
                         help="assign the comment to me, a numeric user id, or an email/username")
     parser.add_argument("--dry-run", action="store_true",
-                        help="print the exact request body and send nothing")
+                        help="print the exact request body and change nothing in ClickUp")
 
 
 def add_common(parser):
@@ -1807,7 +1813,7 @@ def build_parser():
         description="Post a comment on a task (TASK_ID), or a threaded reply under a comment"
                     " (--reply-to COMMENT_ID), from a markdown file. See `clickup comment --help`"
                     " for the supported markdown and the mention syntax. Check it with --dry-run"
-                    " first: that prints the exact request body and sends nothing.",
+                    " first: that prints the exact request body and changes nothing in ClickUp.",
         epilog="examples:\n"
                "  clickup comment create DEV-1234 --file note.md --dry-run\n"
                "  clickup comment create DEV-1234 --file note.md --assign me\n"
@@ -1829,7 +1835,7 @@ def build_parser():
         description="Change a comment or reply: replace its text from a markdown file, mark it"
                     " resolved or not, assign or unassign it. Only what you pass is changed; the"
                     " rest (text, resolved state, assignee) stays as it is. --dry-run prints the"
-                    " exact request body and sends nothing.",
+                    " exact request body and changes nothing in ClickUp.",
         epilog="examples:\n"
                "  clickup comment edit 90120269517292 --file note.md --dry-run\n"
                "  clickup comment edit 90120269517292 --resolve\n"
