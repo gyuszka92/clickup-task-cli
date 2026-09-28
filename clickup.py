@@ -297,6 +297,7 @@ _LIST_LINE = [
 _LIST_PREFIX = {"unchecked": "- [ ] ", "checked": "- [x] ", "bullet": "- "}
 _CODE_BLOCK = {"code-block": {"code-block": "plain"}}
 _LINK = re.compile(r"\[([^\]]+)\]\((\S+?)\)")
+_TASK_REF = re.compile(r"([@!])task\[([^\]\s][^\]]*)\]")
 
 
 def _flanked(line, start, end):
@@ -308,7 +309,19 @@ def _flanked(line, start, end):
             and not before.isalnum() and not after.isalnum())
 
 
-def _inline(line, resolve):
+def task_mention_segment(task_id, team_id):
+    return {"text": task_id, "type": "task_mention",
+            "task_mention": {"task_id": task_id, "team_id": str(team_id)}}
+
+
+def task_preview_segment(task_id):
+    # The UI's own shape; without `text` and `entity` ClickUp stores it but draws no card.
+    return {"text": f"Task preview {task_id}", "type": "link_preview",
+            "link_preview": {"url": f"https://app.clickup.com/t/{task_id}",
+                             "entity": f"task:{task_id}"}}
+
+
+def _inline(line, resolve, resolve_task):
     segments, plain, i = [], "", 0
 
     def emit(segment):
@@ -339,6 +352,13 @@ def _inline(line, resolve):
                 emit({"text": line[i + 1:end], "attributes": {"italic": True}})
                 i = end + 1
                 continue
+        elif ch in "@!" and _TASK_REF.match(line, i):
+            m = _TASK_REF.match(line, i)
+            task_id, team_id = resolve_task(m.group(2).strip())
+            emit(task_mention_segment(task_id, team_id) if m.group(1) == "@"
+                 else task_preview_segment(task_id))
+            i = m.end()
+            continue
         elif line.startswith("@[", i):
             end = line.find("]", i + 2)
             if end > i + 2:
@@ -365,10 +385,11 @@ def _closing_fence(lines, start):
     return None
 
 
-def markdown_to_blocks(text, resolve):
+def markdown_to_blocks(text, resolve, resolve_task):
     """Convert a markdown subset to ClickUp comment segments; anything else stays literal text.
 
-    `resolve(value) -> int` turns the inside of an `@[...]` mention into a ClickUp user id.
+    `resolve(value) -> int` turns the inside of an `@[...]` mention into a ClickUp user id;
+    `resolve_task(value) -> (task_id, team_id)` does the same for `@task[...]` / `!task[...]`.
     """
     lines = text.replace("\r\n", "\n").split("\n")
     if lines and lines[-1] == "":
@@ -391,7 +412,7 @@ def markdown_to_blocks(text, resolve):
             if m:
                 line, attributes = line[m.end():], {"list": {"list": kind}}
                 break
-        segments.extend(_inline(line, resolve))
+        segments.extend(_inline(line, resolve, resolve_task))
         segments.append({"text": "\n", "attributes": attributes} if attributes else {"text": "\n"})
         i += 1
     merged = []
@@ -441,6 +462,14 @@ def _inline_markdown(segment, names):
             return chr(int((segment.get("emoticon") or {}).get("code", ""), 16))
         except (TypeError, ValueError):
             return segment.get("text", "")
+    if segment.get("type") == "task_mention":
+        return f"@task[{(segment.get('task_mention') or {}).get('task_id') or segment.get('text', '?')}]"
+    if segment.get("type") == "link_preview":
+        preview = segment.get("link_preview") or {}
+        entity = preview.get("entity") or ""
+        if entity.startswith("task:"):
+            return f"!task[{entity[len('task:'):]}]"
+        return preview.get("url") or segment.get("text", "")
     text = segment.get("text", "")
     attrs = segment.get("attributes") or {}
     if not text:
@@ -535,6 +564,12 @@ def _describe_member(user):
     return f"{user.get('username') or '?'}{email} (id {user.get('id')})"
 
 
+def _cached_token(cache):
+    if "token" not in cache:
+        cache["token"] = load_token()
+    return cache["token"]
+
+
 def user_resolver(workspace):
     """Return `resolve(value) -> int` for `me`, a numeric id, or a member's email or username.
 
@@ -544,9 +579,7 @@ def user_resolver(workspace):
     cache = {}
 
     def token():
-        if "token" not in cache:
-            cache["token"] = load_token()
-        return cache["token"]
+        return _cached_token(cache)
 
     def members(value):
         if "members" not in cache:
@@ -596,6 +629,49 @@ def user_resolver(workspace):
         lines += [f"hint: did you mean {_describe_member(u)}" for u in near]
         lines.append(USER_HINT.replace("hint: use", "hint: or use"))
         raise CliError("\n".join(lines), EXIT_USAGE)
+
+    return resolve
+
+
+# ---------- linked tasks ----------
+
+def parse_task_ref(value):
+    """`(task id, workspace or None)` from a task URL, a custom id or an internal id."""
+    parsed = urllib.parse.urlparse(value)
+    if parsed.scheme not in ("http", "https"):
+        return value, None
+    parts = [p for p in parsed.path.split("/") if p]
+    rest = parts[parts.index("t") + 1:] if "t" in parts else []
+    if len(rest) == 1:
+        return rest[0], None
+    if len(rest) == 2:  # /t/<workspace>/<custom id>
+        return rest[1], rest[0]
+    raise CliError(f"error: '{value}' is not a ClickUp task URL (https://app.clickup.com/t/...)",
+                   EXIT_USAGE)
+
+
+def task_resolver(workspace):
+    """Return `resolve(value) -> (internal task id, workspace id)`, reading each task once.
+
+    The task is always read, so a wrong id fails here instead of posting a broken link.
+    """
+    cache = {}
+
+    def resolve(value):
+        task_id, team = parse_task_ref(value)
+        team = team or workspace
+        key = (task_id, team)
+        if key not in cache:
+            try:
+                task = api_request("GET", f"/task/{path_part(task_id)}", _cached_token(cache),
+                                   query=task_query(task_id, team)) or {}
+            except ApiError as exc:
+                # Only "no such task" is the user's input; a rate limit or outage stays exit 1.
+                code = EXIT_USAGE if exc.status in (401, 404) else EXIT_API
+                raise CliError(f"error: cannot link task '{value}': {str(exc)[len('error: '):]}",
+                               code)
+            cache[key] = (str(task.get("id") or task_id), str(task.get("team_id") or team))
+        return cache[key]
 
     return resolve
 
@@ -1193,9 +1269,9 @@ def cmd_comment_thread(args):
     print_comments(replies)
 
 
-def read_comment_blocks(path, resolve):
+def read_comment_blocks(path, resolve, workspace):
     text = read_markdown(path, "error: refusing to post an empty comment")
-    return markdown_to_blocks(text, resolve)
+    return markdown_to_blocks(text, resolve, task_resolver(workspace))
 
 
 def dry_run(method, path, body):
@@ -1209,7 +1285,8 @@ def cmd_comment_create(args):
                        " (a reply), not both or neither", EXIT_USAGE)
     resolve = user_resolver(args.workspace)
     # ClickUp appends a `comment_text` sent alongside `comment` as extra plain text.
-    body = {"comment": read_comment_blocks(args.file, resolve), "notify_all": args.notify_all}
+    body = {"comment": read_comment_blocks(args.file, resolve, args.workspace),
+            "notify_all": args.notify_all}
     if args.assign:
         body["assignee"] = resolve(args.assign)
     if args.reply_to:
@@ -1241,7 +1318,7 @@ def cmd_comment_edit(args):
     resolve = user_resolver(args.workspace)
     body, changes = {}, []
     if args.file:
-        body["comment"] = read_comment_blocks(args.file, resolve)
+        body["comment"] = read_comment_blocks(args.file, resolve, args.workspace)
         changes.append("text")
     if args.resolve or args.unresolve:
         body["resolved"] = bool(args.resolve)
@@ -1372,6 +1449,13 @@ mentions:
   bare @word stays plain text. Names and emails need a token that can list the
   workspace's members; a guest's token cannot, so use @[me] or the numeric id.
   --assign takes the same values without the brackets.
+
+task links:
+  A ClickUp task can be linked three ways; each takes a task URL, a custom id
+  (DEV-1234) or an internal id, and the task is read first so a wrong id fails:
+    [text](https://app.clickup.com/t/...)   a plain link
+    @task[DEV-1234]                         an inline chip with the task's name
+    !task[DEV-1234]                         a preview card (put it on its own line)
 
 Always check a comment with --dry-run first: it prints the exact request body
 and sends nothing. A posted comment notifies the task's assignees and watchers

@@ -465,6 +465,25 @@ class LiveTaskTests(unittest.TestCase):
         self.assertTrue(out.startswith("uploaded cli-upload.png · attachment "), out)
         self.assertIn("cli-upload.png", self.assert_ok(cli("task", "get", self.task_id)))
 
+    def test_23_task_links_three_ways(self):
+        # Links the disposable task to itself, so no real task gets a "mentioned in" entry.
+        ref = self.custom_id or self.task_id
+        text = (f"Plain link: [this task]({self.url})\n"
+                f"Inline chip: @task[{ref}]\n"
+                f"!task[{self.url}]\n")
+        comment_id = self.post(text)
+        blocks = self.raw_comments()[comment_id]["comment"]
+        mention = next(b for b in blocks if b.get("type") == "task_mention")
+        preview = next(b for b in blocks if b.get("type") == "link_preview")
+        self.assertEqual(mention["task_mention"]["task_id"], self.task_id)
+        self.assertEqual(preview["link_preview"]["entity"], f"task:{self.task_id}")
+        self.assertTrue(any((b.get("attributes") or {}).get("link") == self.url for b in blocks))
+        out = self.assert_ok(cli("comment", "list", self.task_id, "--all"))
+        self.assertIn(f"Inline chip: @task[{self.task_id}]", out)
+        self.assertIn(f"  !task[{self.task_id}]", out)
+        bad = cli("comment", "create", self.task_id, "--file", self.md_file("@task[ZZZ-999999999]\n"))
+        self.assertEqual(bad.returncode, 2, bad.stderr)
+
     # ---- custom-id variants ----
 
     def test_15_custom_id_variants(self):

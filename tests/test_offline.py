@@ -722,6 +722,10 @@ def ids(value):
     return {"me": 7}.get(value) or int(value)
 
 
+def tasks(value):
+    return {"DEV-1": "869abc123"}.get(value, value), "1234567"
+
+
 BULLET = {"list": {"list": "bullet"}}
 CODE_BLOCK = {"code-block": {"code-block": "plain"}}
 
@@ -752,23 +756,33 @@ class ConverterTests(unittest.TestCase):
         ("hi @[me] and @[42]\n", [{"text": "hi "}, {"type": "tag", "user": {"id": 7}},
                                   {"text": " and "}, {"type": "tag", "user": {"id": 42}},
                                   {"text": "\n"}]),
+        ("link @task[DEV-1]\n!task[DEV-1]\n",
+         [{"text": "link "},
+          {"text": "869abc123", "type": "task_mention",
+           "task_mention": {"task_id": "869abc123", "team_id": "1234567"}},
+          {"text": "\n"},
+          {"text": "Task preview 869abc123", "type": "link_preview",
+           "link_preview": {"url": "https://app.clickup.com/t/869abc123",
+                            "entity": "task:869abc123"}},
+          {"text": "\n"}]),
         ("no final newline", [{"text": "no final newline\n"}]),
         ("crlf\r\nline\r\n", [{"text": "crlf\nline\n"}]),
     ]
 
     LITERAL = ["# heading", "a*b", "2 * 3 * 4", "snake_case_name", "user@example.com",
                "@word stays", "**unclosed", "`unclosed", "[no](link with space)",
-               "| a | b |", "![img](x.png)", "```", "  - nested", "@[] empty"]
+               "| a | b |", "![img](x.png)", "```", "  - nested", "@[] empty",
+               "@task[] empty", "!task[ spaced]", "mytask[x]"]
 
     def test_each_construct(self):
         for text, expected in self.CASES:
             with self.subTest(text=text):
-                self.assertEqual(clickup.markdown_to_blocks(text, ids), expected)
+                self.assertEqual(clickup.markdown_to_blocks(text, ids, tasks), expected)
 
     def test_unsupported_syntax_arrives_literally(self):
         for text in self.LITERAL:
             with self.subTest(text=text):
-                blocks = clickup.markdown_to_blocks(text + "\n", no_users)
+                blocks = clickup.markdown_to_blocks(text + "\n", no_users, no_users)
                 self.assertEqual("".join(b.get("text", "") for b in blocks), text + "\n")
 
     def test_round_trip(self):
@@ -778,7 +792,18 @@ class ConverterTests(unittest.TestCase):
                 "1. first\n2. second\n"
                 "```\nline one\n\n  indented\n```\n"
                 "after\n")
-        self.assertEqual(clickup.blocks_to_text(clickup.markdown_to_blocks(text, no_users)), text)
+        self.assertEqual(clickup.blocks_to_text(clickup.markdown_to_blocks(text, no_users, tasks)),
+                         text)
+
+    def test_task_links_round_trip_by_internal_id(self):
+        text = "See @task[869abc123] and\n!task[869abc123]\n"
+        blocks = clickup.markdown_to_blocks(text, no_users, tasks)
+        self.assertEqual(clickup.blocks_to_text(blocks), text)
+
+    def test_ui_made_link_preview_of_a_non_task_renders_its_url(self):
+        blocks = [{"text": "x", "type": "link_preview",
+                   "link_preview": {"url": "https://e.x/doc", "entity": "doc:1"}}, {"text": "\n"}]
+        self.assertEqual(clickup.blocks_to_text(blocks), "https://e.x/doc\n")
 
     def test_render_tags_and_emoji(self):
         blocks = [{"text": "hi "}, {"type": "tag", "user": {"id": 5, "username": "Ann"}},
@@ -1126,6 +1151,53 @@ class CommentDeleteTests(unittest.TestCase):
             code, _, _, _, requests = self.run_delete(*argv)
             self.assertEqual(code, 2, argv)
             self.assertEqual(requests, [])
+
+
+class TaskLinkTests(TempMarkdown, unittest.TestCase):
+    def test_parse_task_ref(self):
+        self.assertEqual(clickup.parse_task_ref("https://app.clickup.com/t/869abc123"),
+                         ("869abc123", None))
+        self.assertEqual(clickup.parse_task_ref(
+            "https://app.clickup.com/t/1234567/DEV-6528?comment=9"), ("DEV-6528", "1234567"))
+        self.assertEqual(clickup.parse_task_ref("DEV-6528"), ("DEV-6528", None))
+        with self.assertRaises(clickup.CliError) as ctx:
+            clickup.parse_task_ref("https://app.clickup.com/v/l/abc")
+        self.assertEqual(ctx.exception.exit_code, 2)
+
+    def test_create_looks_up_each_linked_task_once(self):
+        task = json.dumps({"id": "869abc123", "team_id": "1234567"}).encode()
+        routes = {"GET /task/DEV-1234": (200, {}, task),
+                  "POST /task/DEV-9/comment": (200, {}, CREATED)}
+        text = ("@task[https://app.clickup.com/t/1234567/DEV-1234?comment=1]\n"
+                "!task[DEV-1234]\n")
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(["comment", "create", "DEV-9", "--file", self.md(text)],
+                                      srv.base)
+        self.assertEqual(code, 0, err)
+        gets = [r for r in srv.requests if r[0] == "GET"]
+        self.assertEqual(len(gets), 1)
+        self.assertIn("custom_task_ids=true", gets[0][1])
+        sent = json.loads(srv.requests[-1][3].decode("utf-8"))["comment"]
+        self.assertEqual(sent[0]["task_mention"], {"task_id": "869abc123", "team_id": "1234567"})
+        self.assertEqual(sent[2]["link_preview"]["entity"], "task:869abc123")
+
+    def test_unknown_linked_task_is_a_usage_error_before_posting(self):
+        wrong = json.dumps({"err": "Team not authorized", "ECODE": "OAUTH_027"}).encode()
+        with FakeServer({"GET /task/": (401, {}, wrong)}) as srv:
+            code, _, err = run_main(["comment", "create", "DEV-9", "--file",
+                                     self.md("@task[DEV-404]\n")], srv.base)
+        self.assertEqual(code, 2)
+        self.assertIn("cannot link task 'DEV-404': Team not authorized", err)
+        self.assertIn("wrong task id", err)
+        self.assertFalse(any(r[0] == "POST" for r in srv.requests))
+
+    def test_rate_limited_task_lookup_stays_an_api_error(self):
+        limited = json.dumps({"err": "Rate limit reached", "ECODE": "APP_002"}).encode()
+        with FakeServer({"GET /task/": (429, {}, limited)}) as srv:
+            code, _, err = run_main(["comment", "create", "DEV-9", "--file",
+                                     self.md("@task[DEV-1]\n")], srv.base)
+        self.assertEqual(code, 1, err)
+        self.assertFalse(any(r[0] == "POST" for r in srv.requests))
 
 
 class UploadTests(unittest.TestCase):
