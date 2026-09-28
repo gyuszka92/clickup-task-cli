@@ -1454,6 +1454,9 @@ mentions:
   bare @word stays plain text. Names and emails need a token that can list the
   workspace's members; a guest's token cannot, so use @[me] or the numeric id.
   --assign takes the same values without the brackets.
+  On a task where no mention has yet been saved by an edit, ClickUp can show a
+  posted mention as blank for a while; it appears once a comment on that task
+  is edited with a mention in it.
 
 task links:
   A ClickUp task can be linked three ways; each takes a task URL, a custom id
