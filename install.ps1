@@ -7,6 +7,8 @@ $ErrorActionPreference = 'Stop'
 # Returns the first candidate that actually runs Python 3.7+. Being on PATH is not enough:
 # Windows ships python/python3 stubs that only point to the Microsoft Store.
 function Find-Python([string[]]$Candidates) {
+    # Under 'Stop', any stderr line from a native command throws, even from a working Python.
+    $ErrorActionPreference = 'Continue'
     foreach ($candidate in $Candidates) {
         $exe, $rest = $candidate -split ' '
         try { $out = & $exe @rest -c 'import sys; print(sys.version_info >= (3, 7))' 2>$null }

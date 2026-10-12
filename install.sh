@@ -59,9 +59,15 @@ mkdir -p "$bin_dir"
 bin_dir=$(cd "$bin_dir" && pwd)
 
 # A relative path lets the one launcher work from Git Bash (/c/...) and WSL (/mnt/c/...).
+# Fails across Windows drives (repo on D:, bin dir on C:), which has no relative path.
 rel=$($sh_python -c 'import os,sys; print(os.path.relpath(sys.argv[1], sys.argv[2]).replace(os.sep, "/"))' \
-      "$(cygpath -w "$repo" 2>/dev/null || echo "$repo")" "$(cygpath -w "$bin_dir" 2>/dev/null || echo "$bin_dir")" \
-      | tr -d '\r')
+      "$(cygpath -w "$repo" 2>/dev/null || echo "$repo")" "$(cygpath -w "$bin_dir" 2>/dev/null || echo "$bin_dir")" 2>/dev/null) \
+    || rel=
+rel=$(printf '%s' "$rel" | tr -d '\r')
+if [ -z "$rel" ]; then
+    echo "error: cannot make a path from $bin_dir to $repo; keep the clone on the same drive as the bin dir" >&2
+    exit 1
+fi
 
 cat > "$bin_dir/clickup" <<EOF
 #!/bin/sh
@@ -88,7 +94,12 @@ case ":$PATH:" in
             echo "  powershell -NoProfile -Command \"[Environment]::SetEnvironmentVariable('Path'," \
                  "[Environment]::GetEnvironmentVariable('Path', 'User') + ';$(cygpath -w "$bin_dir")', 'User')\"" >&2
         else
-            case "${SHELL:-}" in *zsh) rc="$HOME/.zshrc" ;; *) rc="$HOME/.bashrc" ;; esac
+            # macOS Terminal starts bash as a login shell, which reads ~/.bash_profile, not ~/.bashrc.
+            case "${SHELL:-}:$(uname -s)" in
+                *zsh:*) rc="$HOME/.zshrc" ;;
+                *:Darwin) rc="$HOME/.bash_profile" ;;
+                *) rc="$HOME/.bashrc" ;;
+            esac
             case $bin_dir in
                 "$HOME"/*) shown="\$HOME/${bin_dir#"$HOME"/}" ;;
                 *) shown=$bin_dir ;;
