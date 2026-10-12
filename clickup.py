@@ -1650,8 +1650,9 @@ task ids:
 
 tags:
   `tags add` only adds tags from the Space's saved tag list, which you type in
-  once with `clickup tags set TASK_ID NAME...` (guest tokens cannot read a
-  Space's tags). When the list is stale, the error says how to set it again.
+  once with `clickup tags set TASK_ID NAME...` (the list is typed in because
+  a guest's token cannot read a Space's tags). When the list is stale, the
+  error says how to set it again.
 
 checklists:
   Checklist and checklist-item ids are UUIDs. They only come from `clickup
@@ -1711,7 +1712,8 @@ comment text:
 mentions:
   @[me], @[<numeric user id>] or @[<email or username>] mentions a person. A
   bare @word stays plain text. Names and emails need a token that can list the
-  workspace's members; a guest's token cannot, so use @[me] or the numeric id.
+  workspace's members: a full member's token can, a guest's cannot (a guest
+  uses @[me] or the numeric id).
   --assign takes the same values without the brackets.
   On a task where no mention has yet been saved by an edit, ClickUp can show a
   posted mention as blank for a while; it appears once a comment on that task
@@ -1884,9 +1886,9 @@ def build_parser():
     tags_set = tags_cmds.add_parser(
         "set", help="save the full tag list of a task's Space (replaces the saved one)",
         description="Save the complete list of tags that exist in the task's Space, typed in by"
-                    " hand (the list is not read from ClickUp, since guest tokens cannot read"
-                    " Space tags). It replaces any list saved earlier for that Space. Stored in"
-                    " ~/.config/clickup-cli/tags.json, keyed by Space id.",
+                    " hand (the list is not read from ClickUp, because a guest's token cannot"
+                    " read Space tags). It replaces any list saved earlier for that Space."
+                    " Stored in ~/.config/clickup-cli/tags.json, keyed by Space id.",
         epilog="examples:\n"
                "  clickup tags set DEV-1234 'app release' 'to discuss' 'extra deploy steps'\n"
                "  clickup tags set DEV-1234 --file tags.txt",
