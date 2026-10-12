@@ -821,10 +821,10 @@ class ConverterTests(unittest.TestCase):
 
     def test_bare_tag_names_come_from_comment_text(self):
         comment = {"comment": [{"text": "hi "}, {"type": "tag"}, {"text": " end\n"}],
-                   "comment_text": "hi  end\n@Toth Gyula"}
-        self.assertEqual(clickup.bare_tag_names(comment), ["Toth Gyula"])
-        self.assertEqual(clickup.blocks_to_text(comment["comment"], ["Toth Gyula"]),
-                         "hi @Toth Gyula end\n")
+                   "comment_text": "hi  end\n@Jane Doe"}
+        self.assertEqual(clickup.bare_tag_names(comment), ["Jane Doe"])
+        self.assertEqual(clickup.blocks_to_text(comment["comment"], ["Jane Doe"]),
+                         "hi @Jane Doe end\n")
         comment["comment_text"] = "something else"
         self.assertEqual(clickup.bare_tag_names(comment), [])
 
