@@ -1,9 +1,10 @@
 #!/bin/sh
 # Puts `clickup` on PATH.
-#   Git Bash: writes the launchers `clickup` (sh) and `clickup.cmd` (PowerShell/cmd) into
-#             ~/.local/bin, which must be on the Windows user PATH.
-#   WSL:      links ~/.config/clickup-cli/token to the Windows token file, so all shells share
-#             one token, and checks that the Windows ~/.local/bin launcher is reachable.
+#   macOS/Linux: writes the launcher `clickup` (sh) into ~/.local/bin.
+#   Git Bash:    writes the launchers `clickup` (sh) and `clickup.cmd` (PowerShell/cmd) into
+#                ~/.local/bin, which must be on the Windows user PATH.
+#   WSL:         links ~/.config/clickup-cli/token to the Windows token file, so all shells share
+#                one token, and checks that the Windows ~/.local/bin launcher is reachable.
 # Usage: sh install.sh [BIN_DIR]
 set -eu
 
@@ -25,25 +26,75 @@ if grep -qi microsoft /proc/version 2>/dev/null; then
     exit 0
 fi
 
+# Prints the first candidate that actually runs Python 3.7+. Being on PATH is not enough:
+# Windows ships python/python3 stubs that only point to the Microsoft Store.
+find_python() {
+    for candidate in "$@"; do
+        out=$($candidate -c 'import sys; print(sys.version_info >= (3, 7))' 2>/dev/null) || continue
+        case $out in True*) echo "$candidate"; return 0 ;; esac
+    done
+    return 1
+}
+
+no_python() {
+    echo "error: no working Python 3.7 or newer found (tried: $1); install it and run install.sh again" >&2
+    exit 1
+}
+
+windows=false
+command -v cygpath >/dev/null 2>&1 && windows=true
+
+if $windows; then
+    sh_python=$(find_python python3 python "py -3") || no_python "python3, python, py -3"
+    cmd_python=$(find_python python "py -3") || no_python "python, py -3 (for clickup.cmd)"
+    # The same sh launcher also serves WSL (through /mnt/c), where python3 is the usual name.
+    posix_python=python3
+else
+    sh_python=$(find_python python3 python) || no_python "python3, python"
+    posix_python=$sh_python
+fi
+
 bin_dir=${1:-"$HOME/.local/bin"}
 mkdir -p "$bin_dir"
 bin_dir=$(cd "$bin_dir" && pwd)
 
 # A relative path lets the one launcher work from Git Bash (/c/...) and WSL (/mnt/c/...).
-rel=$(python -c 'import os,sys; print(os.path.relpath(sys.argv[1], sys.argv[2]).replace(os.sep, "/"))' \
-      "$(cygpath -w "$repo" 2>/dev/null || echo "$repo")" "$(cygpath -w "$bin_dir" 2>/dev/null || echo "$bin_dir")")
+rel=$($sh_python -c 'import os,sys; print(os.path.relpath(sys.argv[1], sys.argv[2]).replace(os.sep, "/"))' \
+      "$(cygpath -w "$repo" 2>/dev/null || echo "$repo")" "$(cygpath -w "$bin_dir" 2>/dev/null || echo "$bin_dir")" \
+      | tr -d '\r')
 
-printf '#!/bin/sh\nhere=$(cd "$(dirname "$0")" && pwd)\nexec python3 "$here/%s/clickup.py" "$@"\n' "$rel" \
-    > "$bin_dir/clickup"
+cat > "$bin_dir/clickup" <<EOF
+#!/bin/sh
+here=\$(cd "\$(dirname "\$0")" && pwd)
+case "\$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) exec $sh_python "\$here/$rel/clickup.py" "\$@" ;;
+esac
+exec $posix_python "\$here/$rel/clickup.py" "\$@"
+EOF
 chmod +x "$bin_dir/clickup"
-echo "wrote $bin_dir/clickup"
+echo "wrote $bin_dir/clickup (runs $sh_python)"
 
-if command -v cygpath >/dev/null 2>&1; then
-    printf '@python "%s\\clickup.py" %%*\r\n' "$(cygpath -w "$repo")" > "$bin_dir/clickup.cmd"
-    echo "wrote $bin_dir/clickup.cmd"
+if $windows; then
+    printf '@%s "%s\\clickup.py" %%*\r\n' "$cmd_python" "$(cygpath -w "$repo")" > "$bin_dir/clickup.cmd"
+    echo "wrote $bin_dir/clickup.cmd (runs $cmd_python)"
 fi
 
 case ":$PATH:" in
     *":$bin_dir:"*) ;;
-    *) echo "warning: $bin_dir is not on PATH" >&2 ;;
+    *)
+        echo "warning: $bin_dir is not on PATH" >&2
+        if $windows; then
+            echo "  add it to the Windows user PATH with this command, then open a new terminal:" >&2
+            echo "  powershell -NoProfile -Command \"[Environment]::SetEnvironmentVariable('Path'," \
+                 "[Environment]::GetEnvironmentVariable('Path', 'User') + ';$(cygpath -w "$bin_dir")', 'User')\"" >&2
+        else
+            case "${SHELL:-}" in *zsh) rc="$HOME/.zshrc" ;; *) rc="$HOME/.bashrc" ;; esac
+            case $bin_dir in
+                "$HOME"/*) shown="\$HOME/${bin_dir#"$HOME"/}" ;;
+                *) shown=$bin_dir ;;
+            esac
+            echo "  add this line to $rc, then open a new terminal:" >&2
+            echo "  export PATH=\"$shown:\$PATH\"" >&2
+        fi
+        ;;
 esac
