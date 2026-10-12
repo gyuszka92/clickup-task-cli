@@ -895,6 +895,7 @@ def cmd_task_update(args):
 
 # The Space's tag list is saved locally by the user (`tags set`) instead of read from
 # GET /space/{id}/tag, because a guest's token gets ACCESS_015 on every Space endpoint.
+# A member's token can read it, and `tags add` checks it there (see live_space_tags).
 
 def set_hint(target):
     return (f"set it again with the current tags: clickup tags set {target} NAME [NAME ...]"
@@ -924,6 +925,21 @@ def saved_tags_for(space_id, target):
         raise CliError(f"error: the saved tag list for Space {space_id} in {tags_file_path()}"
                        f" is not a list of names\nhint: {set_hint(target)}", EXIT_USAGE)
     return entry
+
+
+def live_space_tags(space_id, token):
+    """Casefolded names of the Space's tags, or None when the token cannot read them.
+
+    A member's token that adds a name the Space lacks makes ClickUp create that Space tag,
+    so `tags add` must refuse such names before posting; a guest's token gets ACCESS_081 instead.
+    """
+    try:
+        resp = api_request("GET", f"/space/{path_part(space_id)}/tag", token) or {}
+    except ApiError as exc:
+        if exc.ecode != "ACCESS_015":
+            raise
+        return None
+    return {(t.get("name") or "").casefold() for t in resp.get("tags") or [] if isinstance(t, dict)}
 
 
 def task_space_id(task):
@@ -1013,6 +1029,15 @@ def cmd_tags_add(args):
         err.append(f"hint: if the tag exists in ClickUp, the saved list is stale;"
                    f" {set_hint(args.task_id)}")
         raise CliError("\n".join(err), EXIT_USAGE)
+    live = live_space_tags(space_id, token)
+    if live is not None:
+        gone = [saved[n.casefold()] for n in cleaned if n.casefold() not in live]
+        if gone:
+            err = [f"error: '{n}' is in the saved tag list but not among Space {space_id}'s tags"
+                   for n in gone]
+            err.append(f"hint: it was probably renamed or deleted in the Space, so the saved list"
+                       f" is stale; {set_hint(args.task_id)}")
+            raise CliError("\n".join(err), EXIT_API)
     responses = []
     try:
         for name in cleaned:

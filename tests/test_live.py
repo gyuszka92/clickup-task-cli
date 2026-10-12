@@ -250,18 +250,27 @@ class LiveTaskTests(unittest.TestCase):
         self.assertNotIn("zz-this-tag-is-not-real-zz", get)
 
     def test_11_stale_saved_tag_is_reported(self):
-        # A token with Space access might create the tag instead of refusing it,
-        # and no test may create a Space tag.
-        if self._space_tags_readable():
-            self.skipTest("this token can read Space tags, so ClickUp might create the tag")
         name = f"zz-clickup-cli-stale-{int(time.time())}"
+        member = self._space_tags_readable()
+        if member:
+            # A member's POST of an unknown name creates the Space tag; if the CLI's check
+            # ever lets one through, delete exactly that tag again.
+            self.addCleanup(self._delete_space_tag_if_created, name)
         self.assert_ok(self.tags_cli("tags", "set", self.task_id, self.tag, name))
         result = self.tags_cli("tags", "add", self.task_id, name)
         err = result.stderr.decode("utf-8", "replace")
         self.assertEqual(result.returncode, 1, err)
-        self.assertIn("ACCESS_081", err)
+        self.assertIn("not among Space" if member else "ACCESS_081", err)
         self.assertIn("saved list is stale", err)
         self.assertNotIn(name, self._task_tag_names())
+        if member:
+            self.assertNotIn(name, self._space_tag_names())
+
+    def _delete_space_tag_if_created(self, name):
+        if name in self._space_tag_names():
+            clickup.api_request("DELETE", f"/space/{self._space_id()}/tag/{clickup.path_part(name)}",
+                                self.token)
+            print(f"\ndeleted Space tag {name} that the test created", file=sys.stderr)
 
     # ---- checklist + items ----
 

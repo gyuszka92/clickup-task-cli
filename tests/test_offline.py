@@ -319,6 +319,15 @@ TASK_WITH_TAGS = {
     }],
 }
 
+# GET /space/{id}/tag as a guest's token sees it: refused, so `tags add` relies on the saved list.
+GUEST_SPACE_TAGS = {"GET /space/": (401, {}, json.dumps(
+    {"err": "You do not have access to this Space", "ECODE": "ACCESS_015"}).encode())}
+
+
+def member_space_tags(*names):
+    return {"GET /space/90120000003/tag": (200, {}, json.dumps(
+        {"tags": [{"name": n} for n in names]}).encode())}
+
 
 class TagsTests(unittest.TestCase):
     def setUp(self):
@@ -402,6 +411,7 @@ class TagsTests(unittest.TestCase):
         routes = {
             "/task/DEV-1234": (200, {}, json.dumps(TASK_WITH_TAGS).encode()),
             "POST /task/DEV-1234/tag/app%20release": (200, {}, b""),
+            **GUEST_SPACE_TAGS,
         }
         with FakeServer(routes) as srv:
             code, out, err = run_main(["tags", "add", "DEV-1234", "APP Release"], srv.base)
@@ -412,7 +422,8 @@ class TagsTests(unittest.TestCase):
         self.assertIn("custom_task_ids=true", post[0][1])
         self.assertIn("team_id=1234567", post[0][1])
         self.assertIn("added tag 'app release' to DEV-1234", out)
-        self.assertFalse(any("/space/" in r[1] for r in srv.requests))
+        self.assertEqual([r[1] for r in srv.requests if "/space/" in r[1]],
+                         ["/space/90120000003/tag"])
 
     def test_add_without_saved_list_refuses_with_set_hint(self):
         with FakeServer({"/task/": (200, {}, json.dumps(TASK_WITH_TAGS).encode())}) as srv:
@@ -443,6 +454,7 @@ class TagsTests(unittest.TestCase):
             "/task/DEV-1234": (200, {}, json.dumps(TASK_WITH_TAGS).encode()),
             "POST /task/DEV-1234/tag/app%20release": (200, {}, b""),
             "POST /task/DEV-1234/tag/gone%20tag": (401, {}, refused),
+            **GUEST_SPACE_TAGS,
         }
         with FakeServer(routes) as srv:
             code, out, err = run_main(["tags", "add", "DEV-1234", "app release", "gone tag"],
@@ -452,6 +464,52 @@ class TagsTests(unittest.TestCase):
         self.assertIn("ACCESS_081", err)
         self.assertIn("'gone tag' is in the saved tag list but ClickUp refused it", err)
         self.assertIn("clickup tags set DEV-1234", err)
+
+    def test_member_token_refuses_a_saved_name_the_space_lacks_before_any_post(self):
+        self.save("app release", "gone tag")
+        routes = {
+            "/task/DEV-1234": (200, {}, json.dumps(TASK_WITH_TAGS).encode()),
+            "POST /task/": (200, {}, b"{}"),
+            **member_space_tags("App Release", "to discuss"),
+        }
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(["tags", "add", "DEV-1234", "app release", "gone tag"],
+                                      srv.base)
+        self.assertEqual(code, 1, err)
+        self.assertEqual(out, "")
+        self.assertIn("'gone tag' is in the saved tag list but not among Space 90120000003's tags",
+                      err)
+        self.assertNotIn("'app release'", err)
+        self.assertIn("saved list is stale", err)
+        self.assertIn("clickup tags set DEV-1234", err)
+        self.assertFalse(any(r[0] == "POST" for r in srv.requests))
+
+    def test_member_token_adds_names_the_space_has_with_one_space_read(self):
+        self.save("app release", "to discuss")
+        routes = {
+            "/task/DEV-1234": (200, {}, json.dumps(TASK_WITH_TAGS).encode()),
+            "POST /task/": (200, {}, b"{}"),
+            **member_space_tags("App Release", "to discuss"),
+        }
+        with FakeServer(routes) as srv:
+            code, out, err = run_main(["tags", "add", "DEV-1234", "app release", "to discuss"],
+                                      srv.base)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len([r for r in srv.requests if r[0] == "POST"]), 2)
+        self.assertEqual(len([r for r in srv.requests if "/space/" in r[1]]), 1)
+
+    def test_space_tag_read_failing_otherwise_is_reported_and_nothing_is_posted(self):
+        self.save("app release")
+        routes = {
+            "/task/DEV-1234": (200, {}, json.dumps(TASK_WITH_TAGS).encode()),
+            "POST /task/": (200, {}, b"{}"),
+            "GET /space/": (500, {}, json.dumps({"err": "boom", "ECODE": "X_1"}).encode()),
+        }
+        with FakeServer(routes) as srv:
+            code, _, err = run_main(["tags", "add", "DEV-1234", "app release"], srv.base)
+        self.assertEqual(code, 1, err)
+        self.assertIn("X_1", err)
+        self.assertFalse(any(r[0] == "POST" for r in srv.requests))
 
     def test_remove_unknown_tag_is_a_usage_error_with_no_delete(self):
         task = json.dumps(TASK_WITH_TAGS).encode()
@@ -480,6 +538,7 @@ class TagsTests(unittest.TestCase):
         routes = {
             "/task/DEV-1234": (200, {}, json.dumps(TASK_WITH_TAGS).encode()),
             "POST /task/DEV-1234/tag/": (200, {}, b"{}"),
+            **GUEST_SPACE_TAGS,
         }
         with FakeServer(routes) as srv:
             code, out, err = run_main(
@@ -493,6 +552,7 @@ class TagsTests(unittest.TestCase):
         routes = {
             "/task/DEV-1234": (200, {}, task),
             "POST /task/DEV-1234/tag/qa%2Fdev": (200, {}, b""),
+            **GUEST_SPACE_TAGS,
         }
         with FakeServer(routes) as srv:
             code, out, err = run_main(["tags", "add", "DEV-1234", "qa/dev"], srv.base)
@@ -510,6 +570,7 @@ class TagsTests(unittest.TestCase):
             "POST /task/DEV-1234/tag/first": (200, {}, b""),
             "POST /task/DEV-1234/tag/second": (
                 400, {}, json.dumps({"err": "Tag not in Space", "ECODE": "X_1"}).encode()),
+            **GUEST_SPACE_TAGS,
         }
         with FakeServer(routes) as srv:
             code, out, err = run_main(
