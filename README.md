@@ -57,8 +57,10 @@ members can mention by name or email; the saved tag list works the same for ever
 ## Tests
 
 ```sh
-python -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -v
 ```
+
+On Windows, use `python` (or `py -3`) in place of `python3`.
 
 `tests/test_offline.py` needs no token or network. The live tests run only when
 `tests/live.local.json` exists; see the top of `tests/test_live.py`.
