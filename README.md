@@ -10,9 +10,14 @@ comments, attachments and time entries. Output is compact text by default, raw J
 
 ## Install
 
-Clone the repository somewhere permanent (the launchers point at that folder), then run the
-installer for your shell from inside it. Each one writes a `clickup` launcher into `~/.local/bin`,
-and if that folder is not on your `PATH` yet, it prints the exact command to add it.
+Clone the repository somewhere permanent (the launchers point at that folder):
+
+```sh
+git clone https://github.com/gyuszka92/clickup-cli.git
+```
+
+Then run the installer for your shell from inside it. Each one writes a `clickup` launcher into
+`~/.local/bin`, and if that folder is not on your `PATH` yet, it prints the exact command to add it.
 
 | Shell | Command |
 |---|---|
@@ -23,6 +28,8 @@ and if that folder is not on your `PATH` yet, it prints the exact command to add
 
 After adding the folder to `PATH`, open a new terminal so it takes effect. On Windows both installers
 write both launchers (`clickup.cmd` for PowerShell/cmd, `clickup` for Git Bash), so one run is enough.
+
+**Updating:** run `git pull` in the clone. The launchers already point there, so no reinstall is needed.
 
 ## Add your API token
 

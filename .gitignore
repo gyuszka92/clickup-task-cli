@@ -1,3 +1,8 @@
 __pycache__/
 tests/live.local.json
 *.token
+.apex/
+HANDOFF*.md
+CLAUDE.md
+CLAUDE.local.md
+assets/
