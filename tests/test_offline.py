@@ -30,7 +30,8 @@ def run_cli(*args, env_extra=None, stdin=None):
     """Run clickup.py as a subprocess with no token configured anywhere."""
     home = tempfile.mkdtemp()
     env = {k: v for k, v in os.environ.items() if k != clickup.TOKEN_ENV}
-    env.update(HOME=home, USERPROFILE=home, PYTHONIOENCODING="utf-8")
+    env.update({"HOME": home, "USERPROFILE": home, "PYTHONIOENCODING": "utf-8",
+                clickup.WORKSPACE_ENV: "1234567"})
     env.update(env_extra or {})
     return subprocess.run([sys.executable, str(ROOT / "clickup.py"), *args], input=stdin,
                           capture_output=True, env=env, timeout=60)
@@ -94,7 +95,8 @@ def run_main(argv, api_base):
     clickup.API_BASE = api_base
     try:
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
-                unittest.mock.patch.dict(os.environ, {clickup.TOKEN_ENV: FAKE_TOKEN}):
+                unittest.mock.patch.dict(os.environ, {clickup.TOKEN_ENV: FAKE_TOKEN,
+                                                     clickup.WORKSPACE_ENV: "1234567"}):
             code = clickup.main(argv)
     finally:
         clickup.API_BASE = old_base
@@ -1113,6 +1115,20 @@ class CommentWriteTests(TempMarkdown, unittest.TestCase):
     def test_dry_run_needs_no_token_without_lookups(self):
         result = run_cli("comment", "create", "DEV-1", "--file", self.md("x\n"), "--dry-run")
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_custom_id_without_workspace_is_a_usage_error(self):
+        # An internal id needs no workspace; a custom id cannot be resolved without one.
+        md = self.md("x\n")
+        ok = run_cli("comment", "create", "869abc123", "--file", md, "--dry-run",
+                     env_extra={clickup.WORKSPACE_ENV: ""})
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        missing = run_cli("comment", "create", "DEV-1", "--file", md, "--dry-run",
+                          env_extra={clickup.WORKSPACE_ENV: ""})
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn(b"no ClickUp workspace id; set CLICKUP_WORKSPACE_ID", missing.stderr)
+        flag = run_cli("--workspace", "42", "comment", "create", "DEV-1", "--file", md, "--dry-run",
+                       env_extra={clickup.WORKSPACE_ENV: ""})
+        self.assertEqual(flag.returncode, 0, flag.stderr)
 
     def test_dry_run_still_resolves_mentions_with_reads_only(self):
         routes = {"GET /user": (200, {}, b'{"user": {"id": 7}}')}

@@ -1,7 +1,8 @@
 """Live tests against the real ClickUp API, run against a disposable task created for the run.
 
 Skipped unless tests/live.local.json exists:
-  {"list_id": "<list to create the task in>", "tag": "<existing tag>", "status": "<optional status>"}
+  {"workspace": "<workspace id>", "list_id": "<list to create the task in>", "tag": "<existing tag>",
+   "status": "<optional status>"}
 Set CLICKUP_TEST_KEEP=1 to keep the task for a look in the ClickUp UI; the task URL is printed.
 """
 
@@ -60,6 +61,7 @@ class LiveTaskTests(unittest.TestCase):
         config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         cls.token = clickup.load_token()
         cls.tag = config["tag"]
+        os.environ[clickup.WORKSPACE_ENV] = config["workspace"]
         cls.time_entries = []
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
         body = {"name": f"clickup-cli test {stamp} — safe to delete", "markdown_content": SEED,
@@ -108,7 +110,7 @@ class LiveTaskTests(unittest.TestCase):
         # Deleting the task does not delete its time entries, so they go first.
         for entry_id in cls.time_entries:
             try:
-                clickup.api_request("DELETE", clickup.time_path(clickup.DEFAULT_WORKSPACE, entry_id),
+                clickup.api_request("DELETE", clickup.time_path(os.environ[clickup.WORKSPACE_ENV], entry_id),
                                     cls.token)
             except clickup.CliError as exc:
                 print(f"\nFAILED to delete test time entry {entry_id}: {exc}", file=sys.stderr)

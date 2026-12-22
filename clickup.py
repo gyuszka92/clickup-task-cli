@@ -18,7 +18,6 @@ from datetime import datetime
 from pathlib import Path
 
 API_BASE = "https://api.clickup.com/api/v2"
-DEFAULT_WORKSPACE = "1234567"
 TOKEN_ENV = "CLICKUP_API_TOKEN"
 WORKSPACE_ENV = "CLICKUP_WORKSPACE_ID"
 TIMEOUT = 30
@@ -99,9 +98,17 @@ def is_custom_id(task_id):
     return bool(CUSTOM_ID_RE.match(task_id))
 
 
+def need_workspace(workspace):
+    if not workspace:
+        raise CliError(f"error: no ClickUp workspace id; set {WORKSPACE_ENV} or pass --workspace ID\n"
+                       "hint: it is the number after app.clickup.com/ in the URL of your ClickUp home page",
+                       EXIT_USAGE)
+    return workspace
+
+
 def task_query(task_id, workspace):
     if is_custom_id(task_id):
-        return {"custom_task_ids": "true", "team_id": workspace}
+        return {"custom_task_ids": "true", "team_id": need_workspace(workspace)}
     return {}
 
 
@@ -584,6 +591,7 @@ def user_resolver(workspace):
 
     def members(value):
         if "members" not in cache:
+            need_workspace(workspace)
             try:
                 teams = (api_request("GET", "/team", token()) or {}).get("teams") or []
             except ApiError as exc:
@@ -1518,7 +1526,7 @@ def timing_body(start, duration):
 
 
 def time_path(workspace, entry_id=None):
-    path = f"/team/{path_part(workspace)}/time_entries"
+    path = f"/team/{path_part(need_workspace(workspace))}/time_entries"
     return f"{path}/{path_part(entry_id)}" if entry_id else path
 
 
@@ -1669,7 +1677,8 @@ token setup:
 
 task ids:
   A custom id such as DEV-1234 (letters, dash, digits) is sent with
-  custom_task_ids=true&team_id=<workspace>. Anything else, such as 869abc123
+  custom_task_ids=true&team_id=<workspace>, so it needs the workspace id
+  ({WORKSPACE_ENV} or --workspace). Anything else, such as 869abc123
   (the id in https://app.clickup.com/t/869abc123), is sent as ClickUp's
   internal id.
 
@@ -1831,8 +1840,8 @@ def add_common(parser):
     parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                         help="print the raw ClickUp API response as JSON instead of the compact view")
     parser.add_argument("--workspace", default=argparse.SUPPRESS, metavar="ID",
-                        help=f"ClickUp workspace (team) id used for custom ids"
-                             f" (default {DEFAULT_WORKSPACE}, or env {WORKSPACE_ENV})")
+                        help=f"ClickUp workspace (team) id, needed for custom ids,"
+                             f" time entries and mentions by name (default: env {WORKSPACE_ENV})")
 
 
 def build_parser():
@@ -1843,10 +1852,10 @@ def build_parser():
         epilog=ROOT_EPILOG, formatter_class=HelpFormatter)
     parser.add_argument("--json", action="store_true", default=False,
                         help="print the raw ClickUp API response as JSON instead of the compact view")
-    parser.add_argument("--workspace", default=os.environ.get(WORKSPACE_ENV, DEFAULT_WORKSPACE),
+    parser.add_argument("--workspace", default=os.environ.get(WORKSPACE_ENV),
                         metavar="ID",
-                        help=f"ClickUp workspace (team) id used for custom ids"
-                             f" (default {DEFAULT_WORKSPACE}, or env {WORKSPACE_ENV})")
+                        help=f"ClickUp workspace (team) id, needed for custom ids,"
+                             f" time entries and mentions by name (default: env {WORKSPACE_ENV})")
     groups = parser.add_subparsers(dest="group", metavar="COMMAND", required=True)
 
     task = groups.add_parser("task", help="read or update a task",
