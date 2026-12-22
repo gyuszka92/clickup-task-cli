@@ -3,6 +3,12 @@
 All notable changes to this project are recorded here. The project uses
 [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+### Changed
+- The workspace id has no built-in default. Set `CLICKUP_WORKSPACE_ID` or pass `--workspace`;
+  custom task ids, time entries and mentions by name stop with a usage error without it.
+
 ## 0.1.0 — 2026-10-21
 
 First shared release.
