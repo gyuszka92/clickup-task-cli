@@ -42,6 +42,34 @@ person. The design choices follow from that:
   distinct exit codes for API errors (1), usage errors (2) and a missing token (3).
 - **One file, standard library only.** `clickup.py` needs Python 3.7 or newer and nothing else.
 
+## Why not ClickUp's MCP server
+
+ClickUp runs an official MCP server at `https://mcp.clickup.com/mcp`. It covers far more of ClickUp
+than this tool (search, Docs, Chat, Lists and Folders), and for that kind of work it is the better
+choice. This CLI does one narrower job: reading and updating tasks from a coding agent. When I built
+it in September 2026, the MCP server could not do all of that job, and its
+[tool list](https://developer.clickup.com/docs/mcp-tools) in December 2026 still shows these gaps:
+
+- **No checklist tools.** It has no tool to create, edit, tick or delete checklists and their items.
+- **No tool that lists a Space's tags**, and time entries can be added but not edited or deleted.
+- **OAuth sign-in only, with a daily cap.** It accepts no personal API token, and without ClickUp's
+  AI add-on it allows 300 calls per rolling 24 hours on the Unlimited plan (100 on Free). The CLI
+  uses a personal token and the REST API's own rate limits.
+
+Two more reasons come from how coding agents work:
+
+- **The agent decides what reaches its context.** An MCP tool's whole response goes into the
+  agent's context. A CLI's output can be filtered, saved to a file, searched, or read in parts, and
+  the default output is already compact.
+- **Batches are one command.** Repeating an action for many items is one shell loop. Through MCP it
+  is one tool call per item, unless the server has a bulk tool for that action.
+
+The tool was also shaped by the account it was built with: a guest in a paid workspace. A guest's
+API token cannot read a Space's tags or the workspace's member list, and creating a tag needs rights
+a guest does not have. So `tags add` checks names against a tag list you save once with `tags set`,
+and comments mention people as `@[me]` or by numeric user id. The same commands work unchanged for
+full members, who can also mention people by name or email.
+
 ## Commands
 
 | Group | What it does |
@@ -110,13 +138,6 @@ task's URL (`https://app.clickup.com/t/869abc123`).
 
 Everything else — every command, its options and an example — is in `clickup --help` and
 `clickup <command> --help`.
-
-## Guest and member accounts
-
-Some things a guest of the workspace cannot do through the API. `tags add` only adds tags from a
-list you save once with `clickup tags set` (a guest's token cannot read a Space's tags), and a guest
-mentions people in comments as `@[me]` or by numeric user id rather than by name or email. Full
-members can mention by name or email; the saved tag list works the same for everyone.
 
 ## Tests
 
